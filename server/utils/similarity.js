@@ -1,0 +1,60 @@
+/**
+ * Cosine Similarity Utility
+ * Compares face embeddings to identify known individuals.
+ */
+
+/**
+ * Calculate the cosine similarity between two vectors.
+ * Returns a value between -1 and 1, where 1 = identical.
+ * @param {number[]} vecA - First embedding vector
+ * @param {number[]} vecB - Second embedding vector
+ * @returns {number} Cosine similarity score
+ */
+function cosineSimilarity(vecA, vecB) {
+  if (vecA.length !== vecB.length) {
+    throw new Error('Vectors must be the same length');
+  }
+
+  let dotProduct = 0;
+  let normA = 0;
+  let normB = 0;
+
+  for (let i = 0; i < vecA.length; i++) {
+    dotProduct += vecA[i] * vecB[i];
+    normA += vecA[i] * vecA[i];
+    normB += vecB[i] * vecB[i];
+  }
+
+  const denominator = Math.sqrt(normA) * Math.sqrt(normB);
+  if (denominator === 0) return 0;
+
+  return dotProduct / denominator;
+}
+
+/**
+ * Find the best match from an array of stored people.
+ * @param {number[]} inputEmbedding - The face embedding to match
+ * @param {Array} people - Array of Person documents from MongoDB
+ * @param {number} threshold - Minimum similarity to consider a match (default: 0.6)
+ * @returns {{ match: object|null, similarity: number }}
+ */
+function findBestMatch(inputEmbedding, people, threshold = 0.6) {
+  let bestMatch = null;
+  let bestSimilarity = -1;
+
+  for (const person of people) {
+    const similarity = cosineSimilarity(inputEmbedding, person.embeddings);
+    if (similarity > bestSimilarity) {
+      bestSimilarity = similarity;
+      bestMatch = person;
+    }
+  }
+
+  if (bestSimilarity >= threshold) {
+    return { match: bestMatch, similarity: bestSimilarity };
+  }
+
+  return { match: null, similarity: bestSimilarity };
+}
+
+module.exports = { cosineSimilarity, findBestMatch };

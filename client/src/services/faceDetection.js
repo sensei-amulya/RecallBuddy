@@ -1,0 +1,157 @@
+/**
+ * Face Detection Service
+ * Handles loading face-api.js models and running face detection/recognition.
+ */
+import * as faceapi from 'face-api.js';
+
+// Track whether models are loaded
+let modelsLoaded = false;
+
+/**
+ * Load all required face-api.js models.
+ * Models must be placed in /public/models/ directory.
+ * @returns {Promise<boolean>}
+ */
+export async function loadModels() {
+  if (modelsLoaded) return true;
+
+  const MODEL_URL = '/models';
+
+  try {
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
+      faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URL),
+      faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
+    ]);
+    modelsLoaded = true;
+    console.log('✅ Face-api.js models loaded successfully');
+    return true;
+  } catch (error) {
+    console.error('❌ Error loading face-api.js models:', error);
+    return false;
+  }
+}
+
+/**
+ * Detect all faces in a video element and return detections with descriptors.
+ * Uses TinyFaceDetector for speed — ideal for real-time processing.
+ * @param {HTMLVideoElement} videoElement
+ * @returns {Promise<Array>} Array of face detections with landmarks and descriptors
+ */
+export async function detectFaces(videoElement) {
+  if (!modelsLoaded || !videoElement) return [];
+
+  try {
+    const detections = await faceapi
+      .detectAllFaces(videoElement, new faceapi.TinyFaceDetectorOptions({
+        inputSize: 320,     // Lower = faster, higher = more accurate
+        scoreThreshold: 0.5,
+      }))
+      .withFaceLandmarks()
+      .withFaceDescriptors()
+      .withFaceExpressions();
+
+    return detections;
+  } catch (error) {
+    console.error('Face detection error:', error);
+    return [];
+  }
+}
+
+/**
+ * Draw face detection results on a canvas overlay.
+ * Renders bounding boxes with a sleek, AR-style appearance.
+ * @param {HTMLCanvasElement} canvas
+ * @param {Array} detections - Face detections from detectFaces()
+ * @param {{ width: number, height: number }} displaySize
+ * @param {Array} identifiedPeople - Array of { detection, person, contextReminder }
+ */
+export function drawDetections(canvas, detections, displaySize, identifiedPeople = []) {
+  const ctx = canvas.getContext('2d');
+
+  // Match canvas to display size
+  faceapi.matchDimensions(canvas, displaySize);
+
+  // Resize detections to match display
+  const resizedDetections = faceapi.resizeResults(detections, displaySize);
+
+  // Clear previous drawings
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Draw custom AR-style bounding boxes
+  resizedDetections.forEach((detection, index) => {
+    const box = detection.detection.box;
+    const identified = identifiedPeople[index];
+
+    // Choose color based on identification
+    const color = identified?.person ? 'rgba(108, 99, 255, 0.8)' : 'rgba(255, 107, 107, 0.7)';
+    const glowColor = identified?.person ? 'rgba(108, 99, 255, 0.3)' : 'rgba(255, 107, 107, 0.2)';
+
+    // Outer glow
+    ctx.shadowColor = glowColor;
+    ctx.shadowBlur = 15;
+
+    // Draw corner brackets instead of full box (AR-style)
+    const cornerLen = Math.min(box.width, box.height) * 0.2;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = 'round';
+
+    // Top-left corner
+    ctx.beginPath();
+    ctx.moveTo(box.x, box.y + cornerLen);
+    ctx.lineTo(box.x, box.y);
+    ctx.lineTo(box.x + cornerLen, box.y);
+    ctx.stroke();
+
+    // Top-right corner
+    ctx.beginPath();
+    ctx.moveTo(box.x + box.width - cornerLen, box.y);
+    ctx.lineTo(box.x + box.width, box.y);
+    ctx.lineTo(box.x + box.width, box.y + cornerLen);
+    ctx.stroke();
+
+    // Bottom-left corner
+    ctx.beginPath();
+    ctx.moveTo(box.x, box.y + box.height - cornerLen);
+    ctx.lineTo(box.x, box.y + box.height);
+    ctx.lineTo(box.x + cornerLen, box.y + box.height);
+    ctx.stroke();
+
+    // Bottom-right corner
+    ctx.beginPath();
+    ctx.moveTo(box.x + box.width - cornerLen, box.y + box.height);
+    ctx.lineTo(box.x + box.width, box.y + box.height);
+    ctx.lineTo(box.x + box.width, box.y + box.height - cornerLen);
+    ctx.stroke();
+
+    // Reset shadow
+    ctx.shadowBlur = 0;
+
+    // Draw thin connecting lines between corners (dotted)
+    ctx.setLineDash([4, 6]);
+    ctx.strokeStyle = identified?.person ? 'rgba(108, 99, 255, 0.25)' : 'rgba(255, 107, 107, 0.2)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(box.x, box.y, box.width, box.height);
+    ctx.setLineDash([]);
+  });
+}
+
+/**
+ * Get the face descriptor (embedding) as a plain array.
+ * @param {Float32Array} descriptor - Face descriptor from face-api.js
+ * @returns {number[]} Plain array of 128 numbers
+ */
+export function descriptorToArray(descriptor) {
+  return Array.from(descriptor);
+}
+
+/**
+ * Check if models are loaded.
+ * @returns {boolean}
+ */
+export function areModelsLoaded() {
+  return modelsLoaded;
+}
