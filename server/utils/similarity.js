@@ -1,9 +1,4 @@
 /**
- * Cosine Similarity Utility
- * Compares face embeddings to identify known individuals.
- */
-
-/**
  * Calculate the cosine similarity between two vectors.
  * Returns a value between -1 and 1, where 1 = identical.
  * @param {number[]} vecA - First embedding vector

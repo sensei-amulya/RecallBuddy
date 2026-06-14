@@ -1,10 +1,6 @@
 const mongoose = require('mongoose');
 
-/**
- * Person Schema
- * Stores face embeddings, conversation history, and LLM-generated summaries
- * for each known individual in the system.
- */
+
 const personSchema = new mongoose.Schema({
   // Display name of the person
   name: {

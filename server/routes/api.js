@@ -222,11 +222,11 @@ router.get('/people', async (req, res) => {
       try {
         people = await Person.find({}).select('-embeddings').sort({ lastSeen: -1 });
       } catch (e) {
-        people = inMemoryPeople.map(({embeddings, ...p}) => p);
+        people = inMemoryPeople.map(({ embeddings, ...p }) => p);
       }
     } else {
       // Return in-memory but hide embeddings for the list view
-      people = inMemoryPeople.map(({embeddings, ...p}) => p);
+      people = inMemoryPeople.map(({ embeddings, ...p }) => p);
     }
     res.json(people);
   } catch (error) {

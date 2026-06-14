@@ -1,4 +1,4 @@
-# 🧠 Recall AI — Memory Assistant for Dementia Care
+# 🧠 RecallBuddy — Memory Assistant for Dementia Care
 
 A real-time AI system that helps dementia patients remember people using **face recognition** and **contextual memory**. The system simulates an AR assistant using a webcam feed and overlays contextual information about detected individuals.
 
@@ -59,7 +59,7 @@ A real-time AI system that helps dementia patients remember people using **face 
 ## 📁 Project Structure
 
 ```
-new proj/
+RecallBuddy/
 ├── client/                          # React Frontend (Vite)
 │   ├── public/
 │   │   └── models/                  # face-api.js model weights
@@ -132,7 +132,7 @@ npm install
 Edit `server/.env`:
 
 ```env
-MONGODB_URI=mongodb://localhost:27017/recall-ai
+MONGODB_URI=mongodb://localhost:27017/recallbuddy
 OPENAI_API_KEY=sk-your-actual-openai-api-key
 PORT=5000
 ```

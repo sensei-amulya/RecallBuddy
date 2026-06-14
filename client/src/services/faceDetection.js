@@ -1,7 +1,4 @@
-/**
- * Face Detection Service
- * Handles loading face-api.js models and running face detection/recognition.
- */
+
 import * as faceapi from 'face-api.js';
 
 // Track whether models are loaded
@@ -154,4 +151,41 @@ export function descriptorToArray(descriptor) {
  */
 export function areModelsLoaded() {
   return modelsLoaded;
+}
+
+/**
+ * Extract and get the dominant emotion from face expressions.
+ * Maps 7 emotions to emoji for AR display.
+ * @param {Object} expressions - Face expressions object from face-api.js
+ * @returns {Object} { emotion: string, probability: number, emoji: string }
+ */
+export function getEmotionData(expressions) {
+  if (!expressions) return { emotion: 'neutral', probability: 0, emoji: '😐' };
+
+  const emotionMap = {
+    'neutral': '😐',
+    'happy': '😊',
+    'sad': '😢',
+    'angry': '😠',
+    'fearful': '😨',
+    'disgusted': '🤢',
+    'surprised': '😮'
+  };
+
+  // Find dominant emotion
+  let maxEmotion = 'neutral';
+  let maxProbability = 0;
+
+  Object.entries(expressions).forEach(([emotion, probability]) => {
+    if (probability > maxProbability) {
+      maxProbability = probability;
+      maxEmotion = emotion;
+    }
+  });
+
+  return {
+    emotion: maxEmotion,
+    probability: (maxProbability * 100).toFixed(1),
+    emoji: emotionMap[maxEmotion] || '😐'
+  };
 }

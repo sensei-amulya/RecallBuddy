@@ -1,24 +1,24 @@
 /**
  * NotificationPanel Component
- * Displays a bottom-right notification panel showing recent face detection events.
+ * Compact single-line pills in the top-right corner.
+ * Only shows the most recent event — not a full list.
  */
 
 export default function NotificationPanel({ notifications }) {
   if (!notifications.length) return null;
 
+  // Only show the 2 most recent
+  const recent = notifications.slice(0, 2);
+
   return (
     <div className="notification-panel" id="notification-panel">
-      {notifications.map((notif) => (
-        <div key={notif.id} className="notification-card">
-          <div className="notification-card__header">
-            <span className="notification-card__name">{notif.title}</span>
-            <span className="notification-card__time">
-              {notif.time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-            </span>
-          </div>
-          <div className="notification-card__body">
-            {notif.body}
-          </div>
+      {recent.map((notif) => (
+        <div key={notif.id} className="notification-pill">
+          <span className="notification-pill__dot" />
+          <span className="notification-pill__name">{notif.title}</span>
+          {notif.body && (
+            <span className="notification-pill__body"> — {notif.body}</span>
+          )}
         </div>
       ))}
     </div>

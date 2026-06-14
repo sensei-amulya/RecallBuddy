@@ -1,16 +1,17 @@
 /**
- * App Component — Recall AI
+ * App Component — RecallBuddy
  * Main application shell that orchestrates:
  * - Webcam view with face detection
  * - Side panels for registration and people management
  * - Speech-to-text conversation capture
  * - Toast notifications
  */
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import WebcamView from './components/WebcamView';
 import RegisterFace from './components/RegisterFace';
 import PeopleManager from './components/PeopleManager';
 import SpeechControl from './components/SpeechControl';
+import useSpeechSynthesis from './hooks/useSpeechSynthesis';
 import { storeConversation } from './services/api';
 import './index.css';
 
@@ -18,7 +19,11 @@ export default function App() {
   const [activePanel, setActivePanel] = useState(null); // 'register' | 'people' | null
   const [currentTranscript, setCurrentTranscript] = useState('');
   const [lastIdentifiedPerson, setLastIdentifiedPerson] = useState(null);
+  const [lastContextReminder, setLastContextReminder] = useState('');
+  const [isAssistantActive, setIsAssistantActive] = useState(false);
   const [toasts, setToasts] = useState([]);
+
+  const { speak, stop: stopSpeaking, isSpeaking } = useSpeechSynthesis();
 
   // Show a toast message
   const showToast = useCallback((message, type = 'info') => {
@@ -33,27 +38,54 @@ export default function App() {
   const handleFaceDetected = useCallback((result) => {
     if (result.identified && result.person) {
       setLastIdentifiedPerson(result.person);
+      setLastContextReminder(result.contextReminder);
     }
   }, []);
+
+  // Handle Assistant Trigger
+  const handleAssistantTrigger = useCallback((active) => {
+    setIsAssistantActive(active);
+    if (!active) {
+      stopSpeaking();
+    } else {
+      showToast('👂 I am listening. How can I help?', 'info');
+    }
+  }, [stopSpeaking, showToast]);
 
   // Handle transcript update from SpeechControl
   const handleTranscriptUpdate = useCallback((text) => {
     setCurrentTranscript(text);
   }, []);
 
-  // Handle conversation end — store in DB
+  // Handle conversation end (or Assistant question end)
   const handleConversationEnd = useCallback(async (text) => {
-    if (lastIdentifiedPerson?.id && text.trim()) {
-      try {
-        await storeConversation(lastIdentifiedPerson.id, text.trim());
-        showToast(`💬 Conversation saved for ${lastIdentifiedPerson.name}`, 'success');
-      } catch (err) {
-        console.error('Failed to store conversation:', err);
-        showToast('Failed to save conversation', 'error');
+    if (isAssistantActive) {
+      // Flow for Assistant Help
+      setIsAssistantActive(false);
+      
+      if (lastIdentifiedPerson) {
+        const response = lastContextReminder || `That is ${lastIdentifiedPerson.name}.`;
+        speak(response);
+        showToast(`🗣️ Assistant: ${response.slice(0, 50)}...`, 'success');
+      } else {
+        const fallback = 'I am sorry, I do not see a familiar face clearly yet. Try looking directly at the camera.';
+        speak(fallback);
+        showToast('⚠️ No face identified yet', 'warning');
+      }
+    } else {
+      // Flow for regular conversation logging
+      if (lastIdentifiedPerson?.id && text.trim()) {
+        try {
+          await storeConversation(lastIdentifiedPerson.id, text.trim());
+          showToast(`💬 Conversation saved for ${lastIdentifiedPerson.name}`, 'success');
+        } catch (err) {
+          console.error('Failed to store conversation:', err);
+          showToast('Failed to save conversation', 'error');
+        }
       }
     }
     setCurrentTranscript('');
-  }, [lastIdentifiedPerson, showToast]);
+  }, [isAssistantActive, lastIdentifiedPerson, lastContextReminder, speak, showToast]);
 
   // Handle successful registration
   const handleRegistered = useCallback((result) => {
@@ -72,7 +104,7 @@ export default function App() {
         <div className="app-header__logo">
           <div className="app-header__icon">🧠</div>
           <div>
-            <h1 className="app-header__title">Recall AI</h1>
+            <h1 className="app-header__title">RecallBuddy</h1>
             <p className="app-header__subtitle">Memory Assistant for Dementia Care</p>
           </div>
         </div>
@@ -101,12 +133,15 @@ export default function App() {
         <WebcamView
           onFaceDetected={handleFaceDetected}
           currentTranscript={currentTranscript}
+          isHighPriority={isAssistantActive}
         />
 
         {/* Speech Controls — bottom left of webcam */}
         <SpeechControl
           onTranscriptUpdate={handleTranscriptUpdate}
           onConversationEnd={handleConversationEnd}
+          onAssistantTrigger={handleAssistantTrigger}
+          isAssistantActive={isAssistantActive}
         />
 
         {/* Side Panels */}

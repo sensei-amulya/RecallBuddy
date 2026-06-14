@@ -3,17 +3,18 @@
  * Main component that handles webcam access, face detection loop,
  * and coordinates with the backend for face identification.
  */
-import { useRef, useState, useEffect, useCallback } from 'react';
-import { loadModels, detectFaces, drawDetections, descriptorToArray } from '../services/faceDetection';
+import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
+import { loadModels, detectFaces, drawDetections, descriptorToArray, getEmotionData } from '../services/faceDetection';
 import { identifyFace } from '../services/api';
 import OverlayUI from './OverlayUI';
 import NotificationPanel from './NotificationPanel';
 
-export default function WebcamView({ onFaceDetected, currentTranscript }) {
+function WebcamView({ onFaceDetected, currentTranscript }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const detectionLoopRef = useRef(null);
   const lastIdentifyTimeRef = useRef(0);
+  const lastNotifyTimeRef = useRef({}); // per-person notification cooldown
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [modelsReady, setModelsReady] = useState(false);
@@ -21,6 +22,7 @@ export default function WebcamView({ onFaceDetected, currentTranscript }) {
   const [identifiedPeople, setIdentifiedPeople] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [emotionData, setEmotionData] = useState([]); // Store emotion for each detected face
 
   // Load face-api models on mount
   useEffect(() => {
@@ -141,14 +143,23 @@ export default function WebcamView({ onFaceDetected, currentTranscript }) {
               isIdentified: result.identified,
             });
 
-            // Add notification for newly identified people
+            // Add notification for newly identified people — 30s cooldown per person
             if (result.identified && result.person) {
               onFaceDetected?.(result);
-              addNotification(
-                `👤 ${result.person.name}`,
-                result.contextReminder,
-                'success'
-              );
+              const personId = result.person.id || result.person.name;
+              const lastNotified = lastNotifyTimeRef.current[personId] || 0;
+              if (now - lastNotified > 30000) {
+                lastNotifyTimeRef.current[personId] = now;
+                // Truncate context to first sentence max 60 chars
+                const shortContext = result.contextReminder
+                  ? result.contextReminder.split('.')[0].slice(0, 60)
+                  : '';
+                addNotification(
+                  `${result.person.name}`,
+                  shortContext,
+                  'success'
+                );
+              }
             }
           });
 
@@ -162,6 +173,10 @@ export default function WebcamView({ onFaceDetected, currentTranscript }) {
 
       // Draw bounding boxes on canvas
       drawDetections(canvas, detections, displaySize, identifiedPeople);
+
+      // Extract emotion data from all detected faces
+      const emotions = detections.map(detection => getEmotionData(detection.expressions));
+      setEmotionData(emotions);
 
       // Next frame — throttle to ~15fps for performance
       setTimeout(() => {
@@ -242,6 +257,7 @@ export default function WebcamView({ onFaceDetected, currentTranscript }) {
       <OverlayUI
         identifiedPeople={identifiedPeople}
         videoRef={videoRef}
+        emotionData={emotionData}
       />
 
       {/* Notification Panel */}
@@ -249,3 +265,6 @@ export default function WebcamView({ onFaceDetected, currentTranscript }) {
     </div>
   );
 }
+
+// Memoize component to prevent unnecessary re-renders
+export default React.memo(WebcamView);

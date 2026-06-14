@@ -6,7 +6,7 @@
 import useSpeechRecognition from '../hooks/useSpeechRecognition';
 import { useEffect } from 'react';
 
-export default function SpeechControl({ onTranscriptUpdate, onConversationEnd }) {
+export default function SpeechControl({ onTranscriptUpdate, onConversationEnd, onAssistantTrigger, isAssistantActive }) {
   const {
     isListening,
     isSupported,
@@ -22,8 +22,19 @@ export default function SpeechControl({ onTranscriptUpdate, onConversationEnd })
     onTranscriptUpdate?.(transcript + interimTranscript);
   }, [transcript, interimTranscript, onTranscriptUpdate]);
 
-  // When stopping, send the final transcript
-  const handleStop = () => {
+  // Handle Assistant Trigger
+  const handleAssistantClick = () => {
+    if (isAssistantActive) {
+      onAssistantTrigger?.(false);
+      stopListening();
+    } else {
+      onAssistantTrigger?.(true);
+      startListening(); // Start listening for the user's question
+    }
+  };
+
+  // When stopping regular conversation logging
+  const handleStopConversation = () => {
     stopListening();
     if (transcript.trim()) {
       onConversationEnd?.(transcript.trim());
@@ -35,7 +46,17 @@ export default function SpeechControl({ onTranscriptUpdate, onConversationEnd })
 
   return (
     <div className="speech-indicator" id="speech-controls">
-      {isListening && (
+      {/* Assistant Help Button */}
+      <button
+        className={`assistant-btn ${isAssistantActive ? 'assistant-btn--active' : ''}`}
+        onClick={handleAssistantClick}
+        title="Ask Assistant who is this"
+        id="assistant-trigger-btn"
+      >
+        <span>{isAssistantActive ? '👂 Listening...' : '❓ Who is this?'}</span>
+      </button>
+
+      {isListening && !isAssistantActive && (
         <>
           <div className="speech-indicator__waves">
             <div className="speech-indicator__bar" />
@@ -49,14 +70,16 @@ export default function SpeechControl({ onTranscriptUpdate, onConversationEnd })
         </>
       )}
 
-      <button
-        className={`speech-btn ${isListening ? 'speech-btn--active' : ''}`}
-        onClick={isListening ? handleStop : startListening}
-        title={isListening ? 'Stop recording' : 'Start recording conversation'}
-        id="speech-toggle-btn"
-      >
-        {isListening ? '⏹' : '🎙'}
-      </button>
+      {!isAssistantActive && (
+        <button
+          className={`speech-btn ${isListening ? 'speech-btn--active' : ''}`}
+          onClick={isListening ? handleStopConversation : startListening}
+          title={isListening ? 'Stop recording' : 'Start recording conversation'}
+          id="speech-toggle-btn"
+        >
+          {isListening ? '⏹' : '🎙'}
+        </button>
+      )}
     </div>
   );
 }

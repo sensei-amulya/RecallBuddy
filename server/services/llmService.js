@@ -1,14 +1,37 @@
 const OpenAI = require('openai');
 require('dotenv').config();
+const crypto = require('crypto');
 
 /**
- * LLM Service
- * Uses Groq (free, ultra-fast) to generate contextual memory prompts
- * that help dementia patients remember people.
- * Groq is OpenAI-compatible — uses the same SDK with a different baseURL.
- *
- * Get a FREE API key at: https://console.groq.com/keys
+ * Generate a cache key from person name and conversation hash
  */
+function generateCacheKey(personName, conversations = []) {
+  const conversationHash = crypto
+    .createHash('md5')
+    .update(JSON.stringify(conversations.slice(-10))) // Last 10 conversations
+    .digest('hex')
+    .substring(0, 8); // First 8 chars
+
+  return `reminder:${personName}:${conversationHash}`;
+}
+
+/**
+ * Check if cache entry is still valid
+ */
+function isCacheValid(timestamp) {
+  return Date.now() - timestamp < CACHE_TTL;
+}
+
+/**
+ * Clear expired cache entries
+ */
+function clearExpiredCache() {
+  for (const [key, value] of responseCache.entries()) {
+    if (!isCacheValid(value.timestamp)) {
+      responseCache.delete(key);
+    }
+  }
+}
 
 const openai = new OpenAI({
   apiKey: process.env.GROQ_API_KEY,
@@ -24,6 +47,18 @@ const openai = new OpenAI({
  * @returns {Promise<string>} A short, warm contextual reminder
  */
 async function generateContextReminder(personName, conversations = [], existingSummary = '', currentInteraction = '') {
+  // Check cache first
+  const cacheKey = generateCacheKey(personName, conversations);
+  if (responseCache.has(cacheKey)) {
+    const cached = responseCache.get(cacheKey);
+    if (isCacheValid(cached.timestamp)) {
+      console.log(`✅ Cache HIT for ${personName}`);
+      return cached.content;
+    } else {
+      responseCache.delete(cacheKey); // Remove expired entry
+    }
+  }
+
   // Build a concise conversation history (last 10 entries max)
   const recentConversations = conversations
     .slice(-10)
@@ -58,7 +93,16 @@ Do NOT start with "This is" — make it more natural.`;
       temperature: 0.7,
     });
 
-    return response.choices[0].message.content.trim();
+    const content = response.choices[0].message.content.trim();
+
+    // Store in cache
+    responseCache.set(cacheKey, {
+      content,
+      timestamp: Date.now(),
+    });
+    console.log(`💾 Cache MISS for ${personName} - stored in cache`);
+
+    return content;
   } catch (error) {
     console.error('LLM Error:', error.message);
     // Fallback: return basic info if LLM fails
@@ -74,6 +118,18 @@ Do NOT start with "This is" — make it more natural.`;
  * @returns {Promise<string>} Updated summary
  */
 async function generateSummary(personName, conversations = [], relationship = 'Unknown') {
+  // Check cache first (separate key for summaries)
+  const summaryKey = `summary:${personName}`;
+  if (responseCache.has(summaryKey)) {
+    const cached = responseCache.get(summaryKey);
+    if (isCacheValid(cached.timestamp)) {
+      console.log(`✅ Summary Cache HIT for ${personName}`);
+      return cached.content;
+    } else {
+      responseCache.delete(summaryKey);
+    }
+  }
+
   const conversationText = conversations
     .slice(-20)
     .map((c) => `[${new Date(c.timestamp).toLocaleDateString()}] ${c.text}`)
@@ -96,11 +152,23 @@ async function generateSummary(personName, conversations = [], relationship = 'U
       temperature: 0.5,
     });
 
-    return response.choices[0].message.content.trim();
+    const content = response.choices[0].message.content.trim();
+
+    // Store in cache
+    responseCache.set(summaryKey, {
+      content,
+      timestamp: Date.now(),
+    });
+    console.log(`💾 Summary Cache MISS for ${personName} - stored in cache`);
+
+    return content;
   } catch (error) {
     console.error('Summary generation error:', error.message);
     return `${personName} — ${relationship}`;
   }
 }
 
-module.exports = { generateContextReminder, generateSummary };
+module.exports = { generateContextReminder, generateSummary, clearExpiredCache };
+
+// Run cache cleanup every 6 hours
+setInterval(clearExpiredCache, 6 * 60 * 60 * 1000);

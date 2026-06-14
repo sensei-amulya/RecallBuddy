@@ -1,66 +1,78 @@
 /**
  * OverlayUI Component
  * Renders AR-style floating labels above detected faces.
- * Displays person name, relationship, and contextual memory reminder.
+ * Shows concise name + relationship only — no mirrored text.
  */
 import { useMemo } from 'react';
+import useSpeechSynthesis from '../hooks/useSpeechSynthesis';
 
-export default function OverlayUI({ identifiedPeople, videoRef }) {
-  // Calculate label positions based on face detection boxes
+export default function OverlayUI({ identifiedPeople, videoRef, emotionData = [] }) {
+  const { speak, isSpeaking } = useSpeechSynthesis();
+
   const labels = useMemo(() => {
     if (!identifiedPeople.length || !videoRef.current) return [];
 
     const video = videoRef.current;
-    const videoRect = video.getBoundingClientRect();
 
-    // Calculate scale factor between video resolution and display size
-    const scaleX = videoRect.width / video.videoWidth;
-    const scaleY = videoRect.height / video.videoHeight;
+    // Use rendered element size (relative to container, not viewport)
+    const displayW = video.clientWidth;
+    const displayH = video.clientHeight;
 
-    // Calculate offset for object-fit: contain centering
+    if (!displayW || !displayH || !video.videoWidth || !video.videoHeight) return [];
+
     const videoAspect = video.videoWidth / video.videoHeight;
-    const containerAspect = videoRect.width / videoRect.height;
+    const containerAspect = displayW / displayH;
 
     let offsetX = 0;
     let offsetY = 0;
 
+    // Account for object-fit: contain letterbox/pillarbox padding
     if (videoAspect > containerAspect) {
-      // Video is wider — letterboxed top/bottom
-      const displayedHeight = videoRect.width / videoAspect;
-      offsetY = (videoRect.height - displayedHeight) / 2;
+      const displayedHeight = displayW / videoAspect;
+      offsetY = (displayH - displayedHeight) / 2;
     } else {
-      // Video is taller — pillarboxed left/right
-      const displayedWidth = videoRect.height * videoAspect;
-      offsetX = (videoRect.width - displayedWidth) / 2;
+      const displayedWidth = displayH * videoAspect;
+      offsetX = (displayW - displayedWidth) / 2;
     }
 
-    const effectiveScaleX = (videoRect.width - offsetX * 2) / video.videoWidth;
-    const effectiveScaleY = (videoRect.height - offsetY * 2) / video.videoHeight;
+    const scaleX = (displayW - offsetX * 2) / video.videoWidth;
+    const scaleY = (displayH - offsetY * 2) / video.videoHeight;
 
     return identifiedPeople.map((item, index) => {
       const box = item.detection.detection.box;
 
-      // Mirror the X position (since webcam is mirrored)
+      // Mirror X to match the CSS-mirrored video feed
       const mirroredX = video.videoWidth - box.x - box.width;
+      const left  = mirroredX * scaleX + offsetX;
+      const top   = box.y * scaleY + offsetY;
+      const w     = box.width  * scaleX;
+      const h     = box.height * scaleY;
 
-      const left = mirroredX * effectiveScaleX + offsetX;
-      const top = box.y * effectiveScaleY + offsetY;
-      const width = box.width * effectiveScaleX;
+      // Concise context: first sentence, max 55 chars
+      const shortContext = item.contextReminder
+        ? item.contextReminder.split('.')[0].slice(0, 55)
+        : null;
+
+      // Get emotion for this face
+      const emotion = emotionData[index] || { emoji: '😐', emotion: 'neutral' };
 
       return {
         key: index,
-        left: left + width / 2 - 100, // Center the label
-        top: top - 10, // Position above the face
+        left: left + w + 10,          // right of the bounding box
+        top:  top  + h / 2 - 28,      // vertically centred on the face
         person: item.person,
-        contextReminder: item.contextReminder,
+        shortContext,
         isIdentified: item.isIdentified,
+        emotion: emotion.emoji,
+        emotionLabel: emotion.emotion,
       };
     });
-  }, [identifiedPeople, videoRef]);
+  }, [identifiedPeople, videoRef, emotionData]);
 
   if (!labels.length) return null;
 
   return (
+    // No scaleX(-1) here — positions are already mirror-corrected above
     <div className="face-overlay" id="face-overlay">
       {labels.map((label) => (
         <div
@@ -69,7 +81,6 @@ export default function OverlayUI({ identifiedPeople, videoRef }) {
           style={{
             left: `${label.left}px`,
             top: `${label.top}px`,
-            transform: 'translateY(-100%)',
           }}
         >
           <div className={`face-label__card ${!label.isIdentified ? 'face-label__card--unknown' : ''}`}>
@@ -78,13 +89,32 @@ export default function OverlayUI({ identifiedPeople, videoRef }) {
                 <>
                   <span>✨</span>
                   <span>{label.person?.name || 'Unknown'}</span>
+                  <button
+                    className="face-label__speak-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const text = label.person.relationship
+                        ? `${label.person.name}, ${label.person.relationship}`
+                        : label.person.name;
+                      speak(text);
+                    }}
+                    title="Hear name"
+                    style={{ pointerEvents: 'auto' }}
+                  >
+                    🔊
+                  </button>
                 </>
               ) : (
                 <>
                   <span>❓</span>
-                  <span>Unknown Person</span>
+                  <span>Unknown</span>
                 </>
               )}
+            </div>
+
+            {/* Emotion Display */}
+            <div className="face-label__emotion" title={label.emotionLabel}>
+              {label.emotion}
             </div>
 
             {label.isIdentified && label.person?.relationship && (
@@ -93,22 +123,12 @@ export default function OverlayUI({ identifiedPeople, videoRef }) {
               </div>
             )}
 
-            {label.contextReminder && (
+            {label.shortContext && (
               <div className="face-label__context">
-                {label.contextReminder}
-              </div>
-            )}
-
-            {label.isIdentified && label.person && (
-              <div className="face-label__meta">
-                <span>Met {label.person.meetingCount || 1}x</span>
-                {label.person.lastSeen && (
-                  <span>Last: {new Date(label.person.lastSeen).toLocaleDateString()}</span>
-                )}
+                {label.shortContext}
               </div>
             )}
           </div>
-          <div className="face-label__connector" />
         </div>
       ))}
     </div>

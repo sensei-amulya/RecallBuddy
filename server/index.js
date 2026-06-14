@@ -50,7 +50,7 @@ io.on('connection', (socket) => {
 });
 
 // MongoDB connection
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/recall-ai';
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/recallbuddy';
 
 // Disable buffering so queries fail immediately if not connected
 mongoose.set('bufferCommands', false);
