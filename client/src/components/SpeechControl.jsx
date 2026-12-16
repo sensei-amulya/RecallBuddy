@@ -5,6 +5,7 @@
  */
 import useSpeechRecognition from '../hooks/useSpeechRecognition';
 import { useEffect } from 'react';
+import { HelpCircle, Ear, Mic, Square } from 'lucide-react';
 
 export default function SpeechControl({ onTranscriptUpdate, onConversationEnd, onAssistantTrigger, isAssistantActive }) {
   const {
@@ -53,7 +54,10 @@ export default function SpeechControl({ onTranscriptUpdate, onConversationEnd, o
         title="Ask Assistant who is this"
         id="assistant-trigger-btn"
       >
-        <span>{isAssistantActive ? '👂 Listening...' : '❓ Who is this?'}</span>
+        <span className="icon-inline">
+          {isAssistantActive ? <Ear size={16} /> : <HelpCircle size={16} />}
+          <span>{isAssistantActive ? 'Listening...' : 'Who is this?'}</span>
+        </span>
       </button>
 
       {isListening && !isAssistantActive && (
@@ -75,9 +79,10 @@ export default function SpeechControl({ onTranscriptUpdate, onConversationEnd, o
           className={`speech-btn ${isListening ? 'speech-btn--active' : ''}`}
           onClick={isListening ? handleStopConversation : startListening}
           title={isListening ? 'Stop recording' : 'Start recording conversation'}
+          aria-label={isListening ? 'Stop recording' : 'Start recording conversation'}
           id="speech-toggle-btn"
         >
-          {isListening ? '⏹' : '🎙'}
+          {isListening ? <Square size={16} /> : <Mic size={18} />}
         </button>
       )}
     </div>

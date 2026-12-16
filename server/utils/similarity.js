@@ -38,6 +38,9 @@ function findBestMatch(inputEmbedding, people, threshold = 0.6) {
   let bestSimilarity = -1;
 
   for (const person of people) {
+    if (!Array.isArray(person?.embeddings) || person.embeddings.length !== inputEmbedding.length) {
+      continue;
+    }
     const similarity = cosineSimilarity(inputEmbedding, person.embeddings);
     if (similarity > bestSimilarity) {
       bestSimilarity = similarity;

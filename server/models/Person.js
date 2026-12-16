@@ -58,7 +58,8 @@ const personSchema = new mongoose.Schema({
   timestamps: true, // adds createdAt and updatedAt
 });
 
-// Index for faster queries
+// Indexes for faster queries and sorting
 personSchema.index({ name: 1 });
+personSchema.index({ lastSeen: -1 });
 
 module.exports = mongoose.model('Person', personSchema);

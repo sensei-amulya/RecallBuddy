@@ -3,18 +3,24 @@
  * Main component that handles webcam access, face detection loop,
  * and coordinates with the backend for face identification.
  */
-import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useRef, useState, useEffect, useCallback } from 'react';
+import { Camera } from 'lucide-react';
 import { loadModels, detectFaces, drawDetections, descriptorToArray, getEmotionData } from '../services/faceDetection';
 import { identifyFace } from '../services/api';
 import OverlayUI from './OverlayUI';
 import NotificationPanel from './NotificationPanel';
 
-function WebcamView({ onFaceDetected, currentTranscript }) {
+function WebcamView({ isCameraEnabled = true, onFaceDetected, currentTranscript }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const detectionLoopRef = useRef(null);
   const lastIdentifyTimeRef = useRef(0);
-  const lastNotifyTimeRef = useRef({}); // per-person notification cooldown
+  const lastNotifyTimeRef = useRef({});
+  const isProcessingRef = useRef(false);
+  const identifiedPeopleRef = useRef([]);
+  const facesCountRef = useRef(0);
+  const lastEmotionKeyRef = useRef('');
+  const currentTranscriptRef = useRef(currentTranscript);
+  const onFaceDetectedRef = useRef(onFaceDetected);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [modelsReady, setModelsReady] = useState(false);
@@ -22,7 +28,28 @@ function WebcamView({ onFaceDetected, currentTranscript }) {
   const [identifiedPeople, setIdentifiedPeople] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [emotionData, setEmotionData] = useState([]); // Store emotion for each detected face
+  const [emotionData, setEmotionData] = useState([]);
+
+  useEffect(() => {
+    currentTranscriptRef.current = currentTranscript;
+  }, [currentTranscript]);
+
+  useEffect(() => {
+    onFaceDetectedRef.current = onFaceDetected;
+  }, [onFaceDetected]);
+
+  // Add notification
+  const addNotification = useCallback((title, body, type = 'info') => {
+    const id = Date.now() + Math.random();
+    setNotifications((prev) => [
+      { id, title, body, type, time: new Date() },
+      ...prev.slice(0, 9),
+    ]);
+
+    setTimeout(() => {
+      setNotifications((prev) => prev.filter((n) => n.id !== id));
+    }, 8000);
+  }, []);
 
   // Load face-api models on mount
   useEffect(() => {
@@ -50,9 +77,9 @@ function WebcamView({ onFaceDetected, currentTranscript }) {
       }
     } catch (error) {
       console.error('Webcam access error:', error);
-      addNotification('⚠️ Camera access denied', 'Please allow camera access to use face detection.', 'error');
+      addNotification('Camera access denied', 'Please allow camera access to use face detection.', 'error');
     }
-  }, []);
+  }, [addNotification]);
 
   // Stop webcam
   const stopWebcam = useCallback(() => {
@@ -62,29 +89,12 @@ function WebcamView({ onFaceDetected, currentTranscript }) {
     }
     setIsStreaming(false);
     setFacesCount(0);
+    identifiedPeopleRef.current = [];
     setIdentifiedPeople([]);
-
-    if (detectionLoopRef.current) {
-      cancelAnimationFrame(detectionLoopRef.current);
-      detectionLoopRef.current = null;
-    }
+    setEmotionData([]);
   }, []);
 
-  // Add notification
-  const addNotification = useCallback((title, body, type = 'info') => {
-    const id = Date.now();
-    setNotifications((prev) => [
-      { id, title, body, type, time: new Date() },
-      ...prev.slice(0, 9), // Keep max 10
-    ]);
-
-    // Auto-remove after 8 seconds
-    setTimeout(() => {
-      setNotifications((prev) => prev.filter((n) => n.id !== id));
-    }, 8000);
-  }, []);
-
-  // Face detection loop
+  // Face detection loop (uses refs so the loop never restarts on state updates)
   useEffect(() => {
     if (!isStreaming || !modelsReady) return;
 
@@ -92,9 +102,13 @@ function WebcamView({ onFaceDetected, currentTranscript }) {
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
 
-    let animationId;
+    let cancelled = false;
+    let animationId = null;
+    let timeoutId = null;
 
     const runDetection = async () => {
+      if (cancelled) return;
+
       if (video.readyState !== 4) {
         animationId = requestAnimationFrame(runDetection);
         return;
@@ -105,100 +119,113 @@ function WebcamView({ onFaceDetected, currentTranscript }) {
         height: video.videoHeight,
       };
 
-      // Detect faces
       const detections = await detectFaces(video);
-      setFacesCount(detections.length);
+      if (cancelled) return;
 
-      // Prepare identification data
-      const identified = [];
+      if (detections.length !== facesCountRef.current) {
+        facesCountRef.current = detections.length;
+        setFacesCount(detections.length);
+      }
 
-      // Only call backend every 2 seconds to avoid overloading
+      if (detections.length === 0 && identifiedPeopleRef.current.length > 0) {
+        identifiedPeopleRef.current = [];
+        setIdentifiedPeople([]);
+      }
+
       const now = Date.now();
       const shouldIdentify = now - lastIdentifyTimeRef.current > 2000;
 
-      if (detections.length > 0 && shouldIdentify && !isProcessing) {
+      if (detections.length > 0 && shouldIdentify && !isProcessingRef.current) {
         lastIdentifyTimeRef.current = now;
+        isProcessingRef.current = true;
         setIsProcessing(true);
 
         try {
-          // Process each detected face
-          const identifyPromises = detections.map(async (detection) => {
-            const embedding = descriptorToArray(detection.descriptor);
-            try {
-              const result = await identifyFace(embedding, currentTranscript || '');
-              return result;
-            } catch (err) {
-              console.warn('Identify request failed:', err);
-              return { identified: false, person: null, contextReminder: '' };
-            }
-          });
+          const results = await Promise.all(
+            detections.map(async (detection) => {
+              const embedding = descriptorToArray(detection.descriptor);
+              try {
+                return await identifyFace(embedding, currentTranscriptRef.current || '');
+              } catch (err) {
+                console.warn('Identify request failed:', err);
+                return { identified: false, person: null, contextReminder: '' };
+              }
+            })
+          );
 
-          const results = await Promise.all(identifyPromises);
+          if (cancelled) return;
 
-          results.forEach((result, i) => {
-            identified.push({
-              detection: detections[i],
-              person: result.person,
-              contextReminder: result.contextReminder,
-              isIdentified: result.identified,
-            });
-
-            // Add notification for newly identified people — 30s cooldown per person
+          const identified = results.map((result, i) => {
             if (result.identified && result.person) {
-              onFaceDetected?.(result);
+              onFaceDetectedRef.current?.(result);
               const personId = result.person.id || result.person.name;
               const lastNotified = lastNotifyTimeRef.current[personId] || 0;
               if (now - lastNotified > 30000) {
                 lastNotifyTimeRef.current[personId] = now;
-                // Truncate context to first sentence max 60 chars
                 const shortContext = result.contextReminder
                   ? result.contextReminder.split('.')[0].slice(0, 60)
                   : '';
-                addNotification(
-                  `${result.person.name}`,
-                  shortContext,
-                  'success'
-                );
+                addNotification(result.person.name, shortContext, 'success');
               }
             }
+
+            return {
+              detection: detections[i],
+              person: result.person,
+              contextReminder: result.contextReminder,
+              isIdentified: result.identified,
+            };
           });
 
+          identifiedPeopleRef.current = identified;
           setIdentifiedPeople(identified);
         } catch (error) {
           console.error('Identification error:', error);
         } finally {
-          setIsProcessing(false);
+          isProcessingRef.current = false;
+          if (!cancelled) {
+            setIsProcessing(false);
+          }
         }
       }
 
-      // Draw bounding boxes on canvas
-      drawDetections(canvas, detections, displaySize, identifiedPeople);
+      // Draw bounding boxes on canvas using latest identified state
+      drawDetections(canvas, detections, displaySize, identifiedPeopleRef.current);
 
-      // Extract emotion data from all detected faces
-      const emotions = detections.map(detection => getEmotionData(detection.expressions));
-      setEmotionData(emotions);
+      // Extract emotion data and only trigger React re-render when emotions change
+      const nextEmotions = detections.map((detection) => getEmotionData(detection.expressions));
+      const emotionKey = nextEmotions.map((e) => e.emotion).join('|');
+      if (emotionKey !== lastEmotionKeyRef.current) {
+        lastEmotionKeyRef.current = emotionKey;
+        setEmotionData(nextEmotions);
+      }
 
-      // Next frame — throttle to ~15fps for performance
-      setTimeout(() => {
-        animationId = requestAnimationFrame(runDetection);
+      // Throttle to ~15fps for performance
+      timeoutId = setTimeout(() => {
+        if (!cancelled) {
+          animationId = requestAnimationFrame(runDetection);
+        }
       }, 66);
     };
 
     animationId = requestAnimationFrame(runDetection);
-    detectionLoopRef.current = animationId;
 
     return () => {
+      cancelled = true;
       if (animationId) cancelAnimationFrame(animationId);
+      if (timeoutId) clearTimeout(timeoutId);
     };
-  }, [isStreaming, modelsReady, currentTranscript, isProcessing, onFaceDetected, addNotification, identifiedPeople]);
+  }, [isStreaming, modelsReady, addNotification]);
 
-  // Auto-start webcam when models are ready
+  // Start or stop webcam dynamically based on isCameraEnabled
   useEffect(() => {
-    if (modelsReady) {
+    if (modelsReady && isCameraEnabled) {
       startWebcam();
+    } else {
+      stopWebcam();
     }
     return () => stopWebcam();
-  }, [modelsReady, startWebcam, stopWebcam]);
+  }, [modelsReady, isCameraEnabled, startWebcam, stopWebcam]);
 
   return (
     <div className="webcam-container" id="webcam-container">
@@ -244,7 +271,9 @@ function WebcamView({ onFaceDetected, currentTranscript }) {
         </>
       ) : (
         <div className="webcam-placeholder">
-          <div className="webcam-placeholder__icon">📷</div>
+          <div className="webcam-placeholder__icon" aria-hidden="true">
+            <Camera size={26} />
+          </div>
           <p className="webcam-placeholder__text">Initializing Camera...</p>
           <p className="webcam-placeholder__subtext">
             Loading AI models and preparing face detection. This may take a moment.
@@ -266,5 +295,4 @@ function WebcamView({ onFaceDetected, currentTranscript }) {
   );
 }
 
-// Memoize component to prevent unnecessary re-renders
 export default React.memo(WebcamView);

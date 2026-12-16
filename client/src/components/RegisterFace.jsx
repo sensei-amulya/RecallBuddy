@@ -4,6 +4,7 @@
  * and register it with a name and relationship label.
  */
 import { useState, useRef, useEffect } from 'react';
+import { Camera, Upload, RefreshCw, X, Check } from 'lucide-react';
 import * as faceapi from 'face-api.js';
 import { registerFace } from '../services/api';
 import { descriptorToArray, areModelsLoaded } from '../services/faceDetection';
@@ -11,10 +12,12 @@ import { descriptorToArray, areModelsLoaded } from '../services/faceDetection';
 export default function RegisterFace({ onClose, onRegistered }) {
   const videoRef = useRef(null);
   const canvasPreviewRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   const [name, setName] = useState('');
   const [relationship, setRelationship] = useState('Friend');
   const [capturedDescriptor, setCapturedDescriptor] = useState(null);
+  const [captureScore, setCaptureScore] = useState(null);
   const [capturedImage, setCapturedImage] = useState(null);
   const [isCapturing, setIsCapturing] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
@@ -35,7 +38,7 @@ export default function RegisterFace({ onClose, onRegistered }) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
-      } catch (err) {
+      } catch {
         setError('Cannot access camera for registration.');
       }
     };
@@ -72,6 +75,7 @@ export default function RegisterFace({ onClose, onRegistered }) {
       }
 
       setCapturedDescriptor(detection.descriptor);
+      setCaptureScore(Math.round(detection.detection.score * 100));
 
       // Draw captured face preview
       const canvas = canvasPreviewRef.current;
@@ -87,6 +91,54 @@ export default function RegisterFace({ onClose, onRegistered }) {
       console.error(err);
     } finally {
       setIsCapturing(false);
+    }
+  };
+
+  // Capture face from an uploaded image file
+  const handleFileUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file || !areModelsLoaded()) return;
+
+    setIsCapturing(true);
+    setError('');
+
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+
+      const img = await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = reject;
+        image.src = dataUrl;
+      });
+
+      const detection = await faceapi
+        .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({
+          inputSize: 320,
+          scoreThreshold: 0.4,
+        }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+
+      if (!detection) {
+        setError('No face detected in the uploaded photo. Please choose a clearer front-facing photo.');
+        return;
+      }
+
+      setCapturedDescriptor(detection.descriptor);
+      setCaptureScore(Math.round(detection.detection.score * 100));
+      setCapturedImage(dataUrl);
+    } catch (err) {
+      setError('Failed to process uploaded photo.');
+      console.error(err);
+    } finally {
+      setIsCapturing(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -133,30 +185,21 @@ export default function RegisterFace({ onClose, onRegistered }) {
       <div className="side-panel__header">
         <h2 className="side-panel__title">Register New Person</h2>
         <button className="side-panel__close" onClick={onClose} aria-label="Close panel">
-          ✕
+          <X size={16} />
         </button>
       </div>
 
       <div className="side-panel__content">
         {/* Camera preview */}
-        <div style={{ marginBottom: '20px' }}>
+        <div style={{ marginBottom: '18px' }}>
           <label className="form-label" style={{ marginBottom: '8px', display: 'block' }}>
             Camera Preview
           </label>
-          <div style={{
-            position: 'relative',
-            borderRadius: 'var(--radius-md)',
-            overflow: 'hidden',
-            border: '1px solid var(--border-subtle)',
-            background: '#000',
-          }}>
+          <div className="register-preview-box">
             <video
               ref={videoRef}
-              style={{
-                width: '100%',
-                display: capturedImage ? 'none' : 'block',
-                transform: 'scaleX(-1)',
-              }}
+              className="register-preview-video"
+              style={{ display: capturedImage ? 'none' : 'block' }}
               muted
               playsInline
             />
@@ -164,7 +207,7 @@ export default function RegisterFace({ onClose, onRegistered }) {
               <img
                 src={capturedImage}
                 alt="Captured face"
-                style={{ width: '100%', display: 'block' }}
+                className="register-preview-img"
               />
             )}
             <canvas ref={canvasPreviewRef} style={{ display: 'none' }} />
@@ -172,30 +215,49 @@ export default function RegisterFace({ onClose, onRegistered }) {
 
           <div style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
             <button
-              className="btn-secondary"
+              className="btn-secondary icon-inline"
               onClick={captureFrame}
               disabled={isCapturing}
-              style={{ flex: 1 }}
+              style={{ flex: 1, justifyContent: 'center' }}
             >
-              {isCapturing ? '📸 Detecting...' : capturedDescriptor ? '🔄 Recapture' : '📸 Capture Face'}
+              {capturedDescriptor ? <RefreshCw size={15} /> : <Camera size={15} />}
+              <span>{isCapturing ? 'Detecting...' : capturedDescriptor ? 'Recapture' : 'Capture Face'}</span>
             </button>
+            <button
+              className="btn-secondary icon-inline"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isCapturing}
+              title="Upload a photo instead of using camera"
+            >
+              <Upload size={15} />
+              <span>Upload</span>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleFileUpload}
+              style={{ display: 'none' }}
+            />
             {capturedDescriptor && (
               <button
                 className="btn-secondary"
                 onClick={() => {
                   setCapturedDescriptor(null);
+                  setCaptureScore(null);
                   setCapturedImage(null);
                 }}
                 style={{ flex: 0 }}
+                aria-label="Clear capture"
               >
-                ✕
+                <X size={15} />
               </button>
             )}
           </div>
 
           {capturedDescriptor && (
             <p className="form-hint" style={{ marginTop: '6px', color: 'var(--accent-secondary)' }}>
-              ✅ Face captured — 128-dim embedding ready
+              ✅ Face captured — 128-dim embedding ready{captureScore ? ` (${captureScore}% confidence)` : ''}
             </p>
           )}
         </div>
@@ -233,15 +295,15 @@ export default function RegisterFace({ onClose, onRegistered }) {
           </div>
 
           {error && (
-            <p style={{ fontSize: '0.82rem', color: 'var(--accent-warning)' }}>
+            <div className="alert-inline alert-inline--error" role="alert">
               {error}
-            </p>
+            </div>
           )}
 
           {success && (
-            <p style={{ fontSize: '0.82rem', color: 'var(--accent-secondary)' }}>
+            <div className="alert-inline alert-inline--success" role="status">
               {success}
-            </p>
+            </div>
           )}
 
           <button
@@ -255,7 +317,10 @@ export default function RegisterFace({ onClose, onRegistered }) {
                 Registering...
               </>
             ) : (
-              '✓ Register Person'
+              <span className="icon-inline">
+                <Check size={16} />
+                <span>Register Person</span>
+              </span>
             )}
           </button>
         </div>

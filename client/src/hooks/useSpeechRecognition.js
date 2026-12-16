@@ -9,14 +9,15 @@ export default function useSpeechRecognition() {
   const [isListening, setIsListening] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [interimTranscript, setInterimTranscript] = useState('');
-  const [isSupported, setIsSupported] = useState(false);
+  const [isSupported] = useState(() => {
+    return typeof window !== 'undefined' && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+  });
   const recognitionRef = useRef(null);
 
   // Check browser support on mount
   useEffect(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (SpeechRecognition) {
-      setIsSupported(true);
       const recognition = new SpeechRecognition();
       recognition.continuous = true;
       recognition.interimResults = true;
@@ -53,7 +54,7 @@ export default function useSpeechRecognition() {
         if (recognitionRef.current?._shouldRestart) {
           try {
             recognition.start();
-          } catch (e) {
+          } catch {
             // Ignore — already started
           }
         } else {
@@ -69,7 +70,7 @@ export default function useSpeechRecognition() {
         recognitionRef.current._shouldRestart = false;
         try {
           recognitionRef.current.stop();
-        } catch (e) {
+        } catch {
           // Ignore
         }
       }
@@ -84,8 +85,8 @@ export default function useSpeechRecognition() {
       setIsListening(true);
       setTranscript('');
       setInterimTranscript('');
-    } catch (e) {
-      console.error('Failed to start speech recognition:', e);
+    } catch {
+      console.error('Failed to start speech recognition');
     }
   }, []);
 
@@ -94,7 +95,7 @@ export default function useSpeechRecognition() {
     recognitionRef.current._shouldRestart = false;
     try {
       recognitionRef.current.stop();
-    } catch (e) {
+    } catch {
       // Ignore
     }
     setIsListening(false);

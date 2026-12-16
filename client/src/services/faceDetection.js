@@ -20,7 +20,6 @@ export async function loadModels() {
       faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
       faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
       faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URL),
-      faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
     ]);
     modelsLoaded = true;
     console.log('✅ Face-api.js models loaded successfully');
@@ -68,8 +67,10 @@ export async function detectFaces(videoElement) {
 export function drawDetections(canvas, detections, displaySize, identifiedPeople = []) {
   const ctx = canvas.getContext('2d');
 
-  // Match canvas to display size
-  faceapi.matchDimensions(canvas, displaySize);
+  // Only resize canvas backing store when dimensions actually change
+  if (canvas.width !== displaySize.width || canvas.height !== displaySize.height) {
+    faceapi.matchDimensions(canvas, displaySize);
+  }
 
   // Resize detections to match display
   const resizedDetections = faceapi.resizeResults(detections, displaySize);
@@ -82,9 +83,9 @@ export function drawDetections(canvas, detections, displaySize, identifiedPeople
     const box = detection.detection.box;
     const identified = identifiedPeople[index];
 
-    // Choose color based on identification
-    const color = identified?.person ? 'rgba(108, 99, 255, 0.8)' : 'rgba(255, 107, 107, 0.7)';
-    const glowColor = identified?.person ? 'rgba(108, 99, 255, 0.3)' : 'rgba(255, 107, 107, 0.2)';
+    // Choose color based on identification (Clinical Sage for known, Coral Red for unknown)
+    const color = identified?.person ? 'rgba(45, 212, 191, 0.9)' : 'rgba(239, 68, 68, 0.78)';
+    const glowColor = identified?.person ? 'rgba(45, 212, 191, 0.25)' : 'rgba(239, 68, 68, 0.2)';
 
     // Outer glow
     ctx.shadowColor = glowColor;
@@ -129,7 +130,7 @@ export function drawDetections(canvas, detections, displaySize, identifiedPeople
 
     // Draw thin connecting lines between corners (dotted)
     ctx.setLineDash([4, 6]);
-    ctx.strokeStyle = identified?.person ? 'rgba(108, 99, 255, 0.25)' : 'rgba(255, 107, 107, 0.2)';
+    ctx.strokeStyle = identified?.person ? 'rgba(45, 212, 191, 0.28)' : 'rgba(239, 68, 68, 0.22)';
     ctx.lineWidth = 1;
     ctx.strokeRect(box.x, box.y, box.width, box.height);
     ctx.setLineDash([]);

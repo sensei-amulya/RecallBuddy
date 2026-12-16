@@ -1,3 +1,5 @@
+const path = require('path');
+const fs = require('fs');
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
@@ -6,73 +8,132 @@ const { Server } = require('socket.io');
 require('dotenv').config();
 
 const apiRoutes = require('./routes/api');
+const { isLlmConfigured } = require('./services/llmService');
+const logger = require('./utils/logger');
+const requestContext = require('./middleware/requestContext');
+const { createRateLimiter } = require('./middleware/rateLimit');
+const { apiNotFoundHandler, errorHandler } = require('./middleware/errorHandler');
+const { attachSignaling } = require('./services/signalingService');
 
 const app = express();
 const httpServer = createServer(app);
 const PORT = process.env.PORT || 5000;
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+
+// Disable Express fingerprint header
+app.disable('x-powered-by');
 
 // Socket.IO for real-time communication
 const io = new Server(httpServer, {
   cors: {
-    origin: ['http://localhost:5173', 'http://localhost:3000'],
+    origin: CORS_ORIGIN,
     methods: ['GET', 'POST'],
   },
+  pingTimeout: 60000,
+  pingInterval: 25000,
+});
+
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=(self)');
+  next();
 });
 
 // Middleware
-app.use(cors({
-  origin: ['http://localhost:5173', 'http://localhost:3000'],
-}));
-app.use(express.json({ limit: '50mb' })); // large payloads for embeddings
+app.use(cors({ origin: CORS_ORIGIN }));
+app.use(requestContext);
+app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
+// Rate-limit API routes (configurable via env)
+const apiLimiter = createRateLimiter({
+  windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+  max: Number(process.env.RATE_LIMIT_MAX) || 180,
+});
+
 // API Routes
-app.use('/api', apiRoutes);
+app.use('/api', apiLimiter, apiRoutes);
+app.use('/api/{*splat}', apiNotFoundHandler);
 
 // Health check
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
-});
-
-// Socket.IO connection handling
-io.on('connection', (socket) => {
-  console.log(`🔌 Client connected: ${socket.id}`);
-
-  // Client can emit face detection events for real-time broadcasting
-  socket.on('face-detected', (data) => {
-    // Broadcast to all other connected clients (e.g., monitoring dashboard)
-    socket.broadcast.emit('face-event', data);
-  });
-
-  socket.on('disconnect', () => {
-    console.log(`❌ Client disconnected: ${socket.id}`);
+  const dbConnected = mongoose.connection.readyState === 1;
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    uptime: Math.round(process.uptime()),
+    database: dbConnected ? 'connected' : 'in-memory',
+    llm: isLlmConfigured() ? 'configured' : 'fallback',
   });
 });
+
+// Serve built frontend in production (when client/dist exists)
+const clientDistPath = path.resolve(__dirname, '../client/dist');
+if (fs.existsSync(clientDistPath)) {
+  app.use(express.static(clientDistPath, { maxAge: '1d' }));
+  app.get('/{*splat}', (req, res, next) => {
+    if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) {
+      return next();
+    }
+    res.sendFile(path.join(clientDistPath, 'index.html'));
+  });
+}
+
+// Centralized error handler (must be registered after routes)
+app.use(errorHandler);
+
+// Socket.IO connection handling, Presence & WebRTC Signaling
+attachSignaling(io);
 
 // MongoDB connection
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/recallbuddy';
 
-// Disable buffering so queries fail immediately if not connected
+// Disable buffering so queries fail gracefully/immediately if not connected
 mongoose.set('bufferCommands', false);
 
-mongoose.connect(MONGODB_URI, {
-  serverSelectionTimeoutMS: 2000, // Timeout after 2 seconds instead of 30s
-})
-  .then(() => {
-    console.log('✅ Connected to MongoDB');
-    httpServer.listen(PORT, () => {
-      console.log(`🚀 Server running on http://localhost:${PORT}`);
-      console.log(`📡 WebSocket server ready`);
-    });
-  })
-  .catch((err) => {
-    console.error('❌ MongoDB connection error:', err.message);
-    console.log('⚠️  Server starting in DUMMY mode (no DB) — data will not persist.');
-    
-    // In dummy mode, we can still run the server
-    httpServer.listen(PORT, () => {
-      console.log(`🚀 Server running on http://localhost:${PORT} (DUMMY MODE)`);
+async function startServer() {
+  // Start HTTP server on 0.0.0.0 for local network accessibility
+  await new Promise((resolve) => {
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(`🚀 Server running on http://0.0.0.0:${PORT}`);
+      console.log(`📡 WebSocket & WebRTC Signaling server ready`);
+      resolve();
     });
   });
 
-module.exports = { app, io };
+  // Connect to MongoDB asynchronously without blocking server start
+  mongoose
+    .connect(MONGODB_URI, {
+      serverSelectionTimeoutMS: 2000,
+    })
+    .then(() => {
+      console.log('✅ Connected to MongoDB');
+    })
+    .catch((err) => {
+      console.warn('⚠️ MongoDB connection error:', err.message);
+      console.log('💡 Running in DUMMY mode (in-memory persistence fallback).');
+    });
+}
+
+function shutdown(signal) {
+  console.log(`\n🛑 Received ${signal}. Shutting down gracefully...`);
+  io.close();
+  httpServer.close(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.close();
+    }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+
+if (require.main === module) {
+  startServer();
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+module.exports = { app, httpServer, io, startServer };

@@ -1,0 +1,14 @@
+{
+  "name": "recallbuddy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RecallBuddy — Memory Assistant for Dementia Care",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "build": "npm --prefix client run build",
+    "start": "NODE_ENV=production npm --prefix server start",
+    "lint": "npm --prefix client run lint",
+    "test": "npm --prefix server test",
+    "verify": "npm run lint && npm run build && npm test"
+  }
+}

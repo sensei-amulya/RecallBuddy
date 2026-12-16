@@ -2,15 +2,28 @@ const OpenAI = require('openai');
 require('dotenv').config();
 const crypto = require('crypto');
 
+// In-memory bounded cache for LLM responses to reduce API billing and latency
+const responseCache = new Map();
+const CACHE_TTL = 30 * 60 * 1000; // 30 minutes cache TTL
+const MAX_CACHE_SIZE = 500;
+
+function setCache(key, content) {
+  if (responseCache.size >= MAX_CACHE_SIZE) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey !== undefined) responseCache.delete(oldestKey);
+  }
+  responseCache.set(key, { content, timestamp: Date.now() });
+}
+
 /**
  * Generate a cache key from person name and conversation hash
  */
 function generateCacheKey(personName, conversations = []) {
   const conversationHash = crypto
-    .createHash('md5')
+    .createHash('sha256')
     .update(JSON.stringify(conversations.slice(-10))) // Last 10 conversations
     .digest('hex')
-    .substring(0, 8); // First 8 chars
+    .substring(0, 12);
 
   return `reminder:${personName}:${conversationHash}`;
 }
@@ -33,10 +46,36 @@ function clearExpiredCache() {
   }
 }
 
-const openai = new OpenAI({
-  apiKey: process.env.GROQ_API_KEY,
-  baseURL: 'https://api.groq.com/openai/v1',
-});
+const apiKey = process.env.GROQ_API_KEY;
+const isPlaceholderKey = !apiKey || apiKey.includes('your-') || apiKey === 'sk-your-openai-api-key-here';
+
+const LLM_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+
+const openai = !isPlaceholderKey
+  ? new OpenAI({
+      apiKey,
+      baseURL: 'https://api.groq.com/openai/v1',
+    })
+  : null;
+
+/**
+ * Check whether the LLM client is configured with a real API key.
+ */
+function isLlmConfigured() {
+  return Boolean(openai);
+}
+
+/**
+ * Invalidate cached entries for a person (e.g. after new conversation or update).
+ */
+function invalidateCache(personName) {
+  if (!personName) return;
+  for (const key of responseCache.keys()) {
+    if (key.startsWith(`reminder:${personName}:`) || key === `summary:${personName}`) {
+      responseCache.delete(key);
+    }
+  }
+}
 
 /**
  * Generate a contextual memory reminder for a recognized person.
@@ -79,9 +118,13 @@ Focus on key facts: who they are, how they know them, and any recent interaction
 Use simple, friendly language. Be specific but concise.
 Do NOT start with "This is" — make it more natural.`;
 
+  if (!openai) {
+    return existingSummary || `${personName} — someone you know.`;
+  }
+
   try {
     const response = await openai.chat.completions.create({
-      model: 'llama-3.3-70b-versatile',
+      model: LLM_MODEL,
       messages: [
         {
           role: 'system',
@@ -95,11 +138,8 @@ Do NOT start with "This is" — make it more natural.`;
 
     const content = response.choices[0].message.content.trim();
 
-    // Store in cache
-    responseCache.set(cacheKey, {
-      content,
-      timestamp: Date.now(),
-    });
+    // Store in bounded cache
+    setCache(cacheKey, content);
     console.log(`💾 Cache MISS for ${personName} - stored in cache`);
 
     return content;
@@ -135,9 +175,13 @@ async function generateSummary(personName, conversations = [], relationship = 'U
     .map((c) => `[${new Date(c.timestamp).toLocaleDateString()}] ${c.text}`)
     .join('\n');
 
+  if (!openai) {
+    return `${personName} — ${relationship}`;
+  }
+
   try {
     const response = await openai.chat.completions.create({
-      model: 'llama-3.3-70b-versatile',
+      model: LLM_MODEL,
       messages: [
         {
           role: 'system',
@@ -154,11 +198,8 @@ async function generateSummary(personName, conversations = [], relationship = 'U
 
     const content = response.choices[0].message.content.trim();
 
-    // Store in cache
-    responseCache.set(summaryKey, {
-      content,
-      timestamp: Date.now(),
-    });
+    // Store in bounded cache
+    setCache(summaryKey, content);
     console.log(`💾 Summary Cache MISS for ${personName} - stored in cache`);
 
     return content;
@@ -168,7 +209,14 @@ async function generateSummary(personName, conversations = [], relationship = 'U
   }
 }
 
-module.exports = { generateContextReminder, generateSummary, clearExpiredCache };
+module.exports = {
+  generateContextReminder,
+  generateSummary,
+  clearExpiredCache,
+  invalidateCache,
+  isLlmConfigured,
+};
 
-// Run cache cleanup every 6 hours
-setInterval(clearExpiredCache, 6 * 60 * 60 * 1000);
+// Run cache cleanup every 6 hours (unref so it doesn't keep test/process alive)
+const cleanupTimer = setInterval(clearExpiredCache, 6 * 60 * 60 * 1000);
+if (cleanupTimer.unref) cleanupTimer.unref();

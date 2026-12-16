@@ -13,8 +13,8 @@ export default function useSpeechSynthesis() {
   // Stop any current speech on unmount
   useEffect(() => {
     return () => {
-      if (synthRef.current) {
-        synthRef.current.cancel();
+      if (typeof window !== 'undefined' && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
       }
     };
   }, []);
