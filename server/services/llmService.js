@@ -1,11 +1,12 @@
 const OpenAI = require('openai');
 require('dotenv').config();
 const crypto = require('crypto');
+const metricsService = require('./metricsService');
 
-// In-memory bounded cache for LLM responses to reduce API billing and latency
 const responseCache = new Map();
-const CACHE_TTL = 30 * 60 * 1000; // 30 minutes cache TTL
+const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 const MAX_CACHE_SIZE = 500;
+const LLM_FAILURE_COOLDOWN_MS = 5 * 60 * 1000; // 5-minute per-provider circuit breaker on 401/403/404
 
 function setCache(key, content) {
   if (responseCache.size >= MAX_CACHE_SIZE) {
@@ -15,29 +16,49 @@ function setCache(key, content) {
   responseCache.set(key, { content, timestamp: Date.now() });
 }
 
-/**
- * Generate a cache key from person name and conversation hash
- */
+function limitWords(text, maxWords = 50) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return words.join(' ');
+  return `${words.slice(0, maxWords).join(' ').replace(/[.,;:!?]+$/, '')}.`;
+}
+
+function buildFallbackReminder(personName, conversations = [], existingSummary = '', relationship = '') {
+  const relPart = relationship && relationship !== 'Unknown' ? ` (${relationship})` : '';
+  const recent = conversations
+    .slice(-3)
+    .map((c) => String(c.text || '').replace(/^\[Video Call\]:\s*/i, '').trim())
+    .filter(Boolean);
+
+  if (recent.length > 0) {
+    const lastTalk = recent[recent.length - 1];
+    const prevTalk = recent.length > 1 ? recent[recent.length - 2] : '';
+    const combined = prevTalk
+      ? `${personName}${relPart} is here. Recently you talked about: ${lastTalk}. Earlier: ${prevTalk}.`
+      : `${personName}${relPart} is here. Last time you talked about: ${lastTalk}.`;
+    return limitWords(combined, 50);
+  }
+
+  if (existingSummary) {
+    return limitWords(existingSummary, 50);
+  }
+
+  return limitWords(`${personName}${relPart} is someone you know.`, 50);
+}
+
 function generateCacheKey(personName, conversations = []) {
   const conversationHash = crypto
     .createHash('sha256')
-    .update(JSON.stringify(conversations.slice(-10))) // Last 10 conversations
+    .update(JSON.stringify(conversations.slice(-10)))
     .digest('hex')
     .substring(0, 12);
 
   return `reminder:${personName}:${conversationHash}`;
 }
 
-/**
- * Check if cache entry is still valid
- */
 function isCacheValid(timestamp) {
   return Date.now() - timestamp < CACHE_TTL;
 }
 
-/**
- * Clear expired cache entries
- */
 function clearExpiredCache() {
   for (const [key, value] of responseCache.entries()) {
     if (!isCacheValid(value.timestamp)) {
@@ -46,28 +67,144 @@ function clearExpiredCache() {
   }
 }
 
-const apiKey = process.env.GROQ_API_KEY;
-const isPlaceholderKey = !apiKey || apiKey.includes('your-') || apiKey === 'sk-your-openai-api-key-here';
-
-const LLM_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
-
-const openai = !isPlaceholderKey
-  ? new OpenAI({
-      apiKey,
-      baseURL: 'https://api.groq.com/openai/v1',
-    })
-  : null;
-
-/**
- * Check whether the LLM client is configured with a real API key.
- */
-function isLlmConfigured() {
-  return Boolean(openai);
+function isUsableKey(key) {
+  return Boolean(
+    key &&
+      typeof key === 'string' &&
+      key.trim().length > 8 &&
+      !key.includes('your-') &&
+      key !== 'sk-your-openai-api-key-here'
+  );
 }
 
-/**
- * Invalidate cached entries for a person (e.g. after new conversation or update).
- */
+function buildDefaultProviders() {
+  const order = (process.env.LLM_PROVIDER_ORDER || 'groq,groq-backup,openai,gemini')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const registry = {
+    groq: () => {
+      const apiKey = process.env.GROQ_API_KEY;
+      if (!isUsableKey(apiKey)) return null;
+      return {
+        name: 'groq',
+        model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
+        client: new OpenAI({
+          apiKey,
+          baseURL: process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
+        }),
+        cooldownUntil: 0,
+      };
+    },
+    'groq-backup': () => {
+      const apiKey = process.env.GROQ_API_KEY;
+      if (!isUsableKey(apiKey)) return null;
+      const primaryModel = process.env.GROQ_MODEL || 'qwen/qwen3.8-27b';
+      const backupModel = process.env.GROQ_BACKUP_MODEL || 'openai/gpt-oss-20b';
+      if (backupModel === primaryModel) return null;
+      return {
+        name: 'groq-backup',
+        model: backupModel,
+        client: new OpenAI({
+          apiKey,
+          baseURL: process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
+        }),
+        cooldownUntil: 0,
+      };
+    },
+    openai: () => {
+      const apiKey = process.env.OPENAI_API_KEY;
+      if (!isUsableKey(apiKey)) return null;
+      return {
+        name: 'openai',
+        model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+        client: new OpenAI({
+          apiKey,
+          ...(process.env.OPENAI_BASE_URL ? { baseURL: process.env.OPENAI_BASE_URL } : {}),
+        }),
+        cooldownUntil: 0,
+      };
+    },
+    gemini: () => {
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!isUsableKey(apiKey)) return null;
+      return {
+        name: 'gemini',
+        model: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+        client: new OpenAI({
+          apiKey,
+          baseURL:
+            process.env.GEMINI_BASE_URL ||
+            'https://generativelanguage.googleapis.com/v1beta/openai/',
+        }),
+        cooldownUntil: 0,
+      };
+    },
+  };
+
+  const providers = [];
+  for (const name of order) {
+    const factory = registry[name];
+    if (factory) {
+      const p = factory();
+      if (p) providers.push(p);
+    }
+  }
+  return providers;
+}
+
+const defaultProviders = buildDefaultProviders();
+
+async function runWithProviderFallback(providers, messages) {
+  const now = Date.now();
+  for (const provider of providers) {
+    if (provider.cooldownUntil && now < provider.cooldownUntil) {
+      continue;
+    }
+
+    try {
+      const response = await provider.client.chat.completions.create({
+        model: provider.model,
+        messages,
+        max_tokens: 260,
+        temperature: 0.4,
+      });
+
+      const raw = response?.choices?.[0]?.message?.content
+        ?.replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
+      if (raw) {
+        return { content: limitWords(raw, 50), provider: provider.name };
+      }
+    } catch (error) {
+      console.error(`LLM Error (${provider.name}):`, error.message);
+      if (error.status === 401 || error.status === 403 || error.status === 404) {
+        provider.cooldownUntil = Date.now() + LLM_FAILURE_COOLDOWN_MS;
+      }
+    }
+  }
+
+  return null;
+}
+
+function isLlmConfigured(providers = defaultProviders) {
+  return providers.length > 0;
+}
+
+function getLlmStatus(providers = defaultProviders) {
+  const now = Date.now();
+  return {
+    configured: providers.length > 0,
+    providers: providers.map((p) => ({
+      name: p.name,
+      model: p.model,
+      healthy: !p.cooldownUntil || now >= p.cooldownUntil,
+      cooldownRemainingSec: p.cooldownUntil && p.cooldownUntil > now ? Math.ceil((p.cooldownUntil - now) / 1000) : 0,
+    })),
+  };
+}
+
 function invalidateCache(personName) {
   if (!personName) return;
   for (const key of responseCache.keys()) {
@@ -77,97 +214,84 @@ function invalidateCache(personName) {
   }
 }
 
-/**
- * Generate a contextual memory reminder for a recognized person.
- * @param {string} personName - Name of the recognized person
- * @param {Array} conversations - Past conversation logs
- * @param {string} existingSummary - Current summary if any
- * @param {string} currentInteraction - Current speech/context (optional)
- * @returns {Promise<string>} A short, warm contextual reminder
- */
-async function generateContextReminder(personName, conversations = [], existingSummary = '', currentInteraction = '') {
-  // Check cache first
+async function generateContextReminder(
+  personName,
+  conversations = [],
+  existingSummary = '',
+  currentInteraction = '',
+  relationship = '',
+  providers = defaultProviders
+) {
   const cacheKey = generateCacheKey(personName, conversations);
-  if (responseCache.has(cacheKey)) {
+  if (providers === defaultProviders && responseCache.has(cacheKey)) {
     const cached = responseCache.get(cacheKey);
     if (isCacheValid(cached.timestamp)) {
-      console.log(`✅ Cache HIT for ${personName}`);
       return cached.content;
-    } else {
-      responseCache.delete(cacheKey); // Remove expired entry
     }
+    responseCache.delete(cacheKey);
   }
 
-  // Build a concise conversation history (last 10 entries max)
+  if (!providers || providers.length === 0) {
+    metricsService.recordLlmCall(true);
+    return buildFallbackReminder(personName, conversations, existingSummary, relationship);
+  }
+
   const recentConversations = conversations
     .slice(-10)
     .map((c, i) => `${i + 1}. [${new Date(c.timestamp).toLocaleDateString()}] ${c.text}`)
     .join('\n');
 
   const prompt = `You are an AI assistant helping a dementia patient remember people they know.
-A person named "${personName}" has been detected in front of the patient.
+A person named "${personName}"${relationship ? ` (relationship: ${relationship})` : ''} is in front of the patient.
 
 ${existingSummary ? `Existing relationship summary: ${existingSummary}` : 'No prior summary available.'}
 
-${recentConversations ? `Recent conversation history with this person:\n${recentConversations}` : 'No conversation history yet.'}
+${recentConversations ? `Recent conversation history:\n${recentConversations}` : 'No conversation history yet.'}
 
 ${currentInteraction ? `Current interaction context: ${currentInteraction}` : ''}
 
-Generate a SHORT, warm, and reassuring contextual reminder (2-3 sentences max) to help the patient remember this person.
-Focus on key facts: who they are, how they know them, and any recent interactions.
-Use simple, friendly language. Be specific but concise.
-Do NOT start with "This is" — make it more natural.`;
+Write a warm, clear memory reminder in 35 to 50 words MAX so the patient immediately remembers who this is and what they talked about last time.
+Do NOT invent facts not in the history. Use simple, comforting language.`;
 
-  if (!openai) {
-    return existingSummary || `${personName} — someone you know.`;
+  const result = await runWithProviderFallback(providers, [
+    {
+      role: 'system',
+      content:
+        'You are a gentle AI assistant helping dementia patients remember loved ones. Stay strictly factual to the provided history and keep output under 50 words.',
+    },
+    { role: 'user', content: prompt },
+  ]);
+
+  if (result?.content) {
+    metricsService.recordLlmCall(false);
+    if (providers === defaultProviders) {
+      setCache(cacheKey, result.content);
+    }
+    return result.content;
   }
 
-  try {
-    const response = await openai.chat.completions.create({
-      model: LLM_MODEL,
-      messages: [
-        {
-          role: 'system',
-          content: 'You are a gentle, caring AI assistant that helps dementia patients remember their loved ones. Keep responses brief, warm, and factual.',
-        },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: 150,
-      temperature: 0.7,
-    });
-
-    const content = response.choices[0].message.content.trim();
-
-    // Store in bounded cache
-    setCache(cacheKey, content);
-    console.log(`💾 Cache MISS for ${personName} - stored in cache`);
-
-    return content;
-  } catch (error) {
-    console.error('LLM Error:', error.message);
-    // Fallback: return basic info if LLM fails
-    return existingSummary || `${personName} — someone you know.`;
-  }
+  metricsService.recordLlmCall(true);
+  return buildFallbackReminder(personName, conversations, existingSummary, relationship);
 }
 
-/**
- * Generate/update a relationship summary for long-term storage.
- * @param {string} personName - Name of the person
- * @param {Array} conversations - Full conversation history
- * @param {string} relationship - Relationship label
- * @returns {Promise<string>} Updated summary
- */
-async function generateSummary(personName, conversations = [], relationship = 'Unknown') {
-  // Check cache first (separate key for summaries)
+async function generateSummary(
+  personName,
+  conversations = [],
+  relationship = 'Unknown',
+  providers = defaultProviders
+) {
   const summaryKey = `summary:${personName}`;
-  if (responseCache.has(summaryKey)) {
+  if (providers === defaultProviders && responseCache.has(summaryKey)) {
     const cached = responseCache.get(summaryKey);
     if (isCacheValid(cached.timestamp)) {
-      console.log(`✅ Summary Cache HIT for ${personName}`);
       return cached.content;
-    } else {
-      responseCache.delete(summaryKey);
     }
+    responseCache.delete(summaryKey);
+  }
+
+  if (!providers || providers.length === 0) {
+    metricsService.recordLlmCall(true);
+    return buildFallbackReminder(personName, conversations, '', relationship);
   }
 
   const conversationText = conversations
@@ -175,38 +299,28 @@ async function generateSummary(personName, conversations = [], relationship = 'U
     .map((c) => `[${new Date(c.timestamp).toLocaleDateString()}] ${c.text}`)
     .join('\n');
 
-  if (!openai) {
-    return `${personName} — ${relationship}`;
+  const result = await runWithProviderFallback(providers, [
+    {
+      role: 'system',
+      content:
+        'Summarize the relationship and recent conversations between a dementia patient and a loved one in under 50 words. Stay factual.',
+    },
+    {
+      role: 'user',
+      content: `Person: ${personName}\nRelationship: ${relationship}\n\nConversation history:\n${conversationText || 'None yet.'}\n\nWrite a ~50-word summary.`,
+    },
+  ]);
+
+  if (result?.content) {
+    metricsService.recordLlmCall(false);
+    if (providers === defaultProviders) {
+      setCache(summaryKey, result.content);
+    }
+    return result.content;
   }
 
-  try {
-    const response = await openai.chat.completions.create({
-      model: LLM_MODEL,
-      messages: [
-        {
-          role: 'system',
-          content: 'Summarize the relationship between a dementia patient and a known person. Be concise (2-3 sentences).',
-        },
-        {
-          role: 'user',
-          content: `Person: ${personName}\nRelationship: ${relationship}\n\nConversation history:\n${conversationText || 'None yet.'}\n\nWrite a brief relationship summary.`,
-        },
-      ],
-      max_tokens: 100,
-      temperature: 0.5,
-    });
-
-    const content = response.choices[0].message.content.trim();
-
-    // Store in bounded cache
-    setCache(summaryKey, content);
-    console.log(`💾 Summary Cache MISS for ${personName} - stored in cache`);
-
-    return content;
-  } catch (error) {
-    console.error('Summary generation error:', error.message);
-    return `${personName} — ${relationship}`;
-  }
+  metricsService.recordLlmCall(true);
+  return buildFallbackReminder(personName, conversations, '', relationship);
 }
 
 module.exports = {
@@ -215,8 +329,11 @@ module.exports = {
   clearExpiredCache,
   invalidateCache,
   isLlmConfigured,
+  getLlmStatus,
+  buildFallbackReminder,
+  limitWords,
+  runWithProviderFallback,
 };
 
-// Run cache cleanup every 6 hours (unref so it doesn't keep test/process alive)
 const cleanupTimer = setInterval(clearExpiredCache, 6 * 60 * 60 * 1000);
 if (cleanupTimer.unref) cleanupTimer.unref();

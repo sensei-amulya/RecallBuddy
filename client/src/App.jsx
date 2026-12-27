@@ -1,24 +1,54 @@
 /**
  * App Component — RecallBuddy
- * Main application shell that orchestrates:
- * - Webcam view with face detection
- * - Side panels for registration and people management
- * - Speech-to-text conversation capture
- * - Toast notifications
+ * Spatial Graphite Studio Layout:
+ * - Sleek top header with centered segmented navigation
+ * - Two-column stage: Live AR Camera + Speech Dock | Memory Companion / Drawer
  */
 import { useState, useCallback, useEffect } from 'react';
-import { Brain, Camera, CameraOff, Video, UserPlus, Users, PhoneIncoming, Check, X } from 'lucide-react';
+import {
+  Brain,
+  Camera,
+  CameraOff,
+  Video,
+  UserPlus,
+  Users,
+  PhoneIncoming,
+  Check,
+  X,
+  Sun,
+  Moon,
+  Eye,
+  LogIn,
+  LogOut,
+  HeartHandshake,
+} from 'lucide-react';
 import WebcamView from './components/WebcamView';
 import RegisterFace from './components/RegisterFace';
 import PeopleManager from './components/PeopleManager';
+import MemoryCompanion from './components/MemoryCompanion';
 import SpeechControl from './components/SpeechControl';
 import VideoCall from './components/VideoCall';
+import PatientHome from './components/PatientHome';
+import AuthModal from './components/AuthModal';
 import useSpeechSynthesis from './hooks/useSpeechSynthesis';
 import usePresenceAndCalls from './hooks/usePresenceAndCalls';
-import { getHealth, storeConversation } from './services/api';
+import useTheme from './hooks/useTheme';
+import {
+  getHealth,
+  storeConversation,
+  getAuthToken,
+  getStoredUser,
+  clearAuth,
+} from './services/api';
 import './index.css';
 
 export default function App() {
+  const [authUser, setAuthUser] = useState(() => getStoredUser());
+  const [authToken, setAuthToken] = useState(() => getAuthToken());
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [viewMode, setViewMode] = useState(() =>
+    getStoredUser()?.role === 'Patient' ? 'patient' : 'caregiver'
+  );
   const [activePanel, setActivePanel] = useState(null); // 'register' | 'people' | 'videocall' | null
   const [isCameraEnabled, setIsCameraEnabled] = useState(true);
   const [currentTranscript, setCurrentTranscript] = useState('');
@@ -26,14 +56,19 @@ export default function App() {
   const [lastContextReminder, setLastContextReminder] = useState('');
   const [isAssistantActive, setIsAssistantActive] = useState(false);
   const [toasts, setToasts] = useState([]);
-  const [serverStatus, setServerStatus] = useState(null); // { database, llm } | 'offline'
+  const [serverStatus, setServerStatus] = useState(null);
   const [pendingCallRoomId, setPendingCallRoomId] = useState(null);
+  const [statsVersion, setStatsVersion] = useState(0);
 
+  const { theme, toggleTheme } = useTheme();
   const { speak, stop: stopSpeaking } = useSpeechSynthesis();
-  const presence = usePresenceAndCalls();
-  const { acceptedRoomId, clearAcceptedRoom } = presence;
+  const presence = usePresenceAndCalls(
+    authUser?.displayName || 'Patient / User',
+    authUser?.role || 'Patient',
+    authToken
+  );
+  const { acceptedRoomId, clearAcceptedRoom, setDisplayName, setRole } = presence;
 
-  // Open VideoCall automatically when an outgoing invite is accepted
   useEffect(() => {
     if (acceptedRoomId) {
       const frame = requestAnimationFrame(() => {
@@ -46,7 +81,6 @@ export default function App() {
     return undefined;
   }, [acceptedRoomId, clearAcceptedRoom]);
 
-  // Poll backend health status
   useEffect(() => {
     let mounted = true;
     const checkHealth = async () => {
@@ -65,7 +99,6 @@ export default function App() {
     };
   }, []);
 
-  // Close active side panel on Escape key
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key === 'Escape' && activePanel) {
@@ -76,16 +109,14 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activePanel]);
 
-  // Show a toast message
   const showToast = useCallback((message, type = 'info') => {
-    const id = Date.now();
+    const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, message, type }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4000);
   }, []);
 
-  // Handle new face detection from WebcamView
   const handleFaceDetected = useCallback((result) => {
     if (result.identified && result.person) {
       setLastIdentifiedPerson(result.person);
@@ -93,186 +124,306 @@ export default function App() {
     }
   }, []);
 
-  // Handle Assistant Trigger
-  const handleAssistantTrigger = useCallback((active) => {
-    setIsAssistantActive(active);
-    if (!active) {
-      stopSpeaking();
-    } else {
-      showToast('👂 I am listening. How can I help?', 'info');
-    }
-  }, [stopSpeaking, showToast]);
+  const handleAssistantTrigger = useCallback(
+    (active) => {
+      setIsAssistantActive(active);
+      if (!active) {
+        stopSpeaking();
+      } else {
+        showToast('Listening — ask about the person in front of you.', 'info');
+      }
+    },
+    [stopSpeaking, showToast]
+  );
 
-  // Handle transcript update from SpeechControl
   const handleTranscriptUpdate = useCallback((text) => {
     setCurrentTranscript(text);
   }, []);
 
-  // Handle conversation end (or Assistant question end)
-  const handleConversationEnd = useCallback(async (text) => {
-    if (isAssistantActive) {
-      // Flow for Assistant Help
-      setIsAssistantActive(false);
-      
-      if (lastIdentifiedPerson) {
-        const response = lastContextReminder || `That is ${lastIdentifiedPerson.name}.`;
-        speak(response);
-        showToast(`🗣️ Assistant: ${response.slice(0, 50)}...`, 'success');
-      } else {
-        const fallback = 'I am sorry, I do not see a familiar face clearly yet. Try looking directly at the camera.';
-        speak(fallback);
-        showToast('⚠️ No face identified yet', 'warning');
-      }
-    } else {
-      // Flow for regular conversation logging
-      if (lastIdentifiedPerson?.id && text.trim()) {
+  const handleConversationEnd = useCallback(
+    async (text) => {
+      if (isAssistantActive) {
+        setIsAssistantActive(false);
+
+        if (lastIdentifiedPerson) {
+          const response = lastContextReminder || `That is ${lastIdentifiedPerson.name}.`;
+          speak(response);
+          showToast(`Assistant: ${response.slice(0, 50)}...`, 'success');
+        } else {
+          const fallback =
+            'I am sorry, I do not see a familiar face clearly yet. Try looking directly at the camera.';
+          speak(fallback);
+          showToast('No face identified yet', 'warning');
+        }
+      } else if (lastIdentifiedPerson?.id && text.trim()) {
         try {
           await storeConversation(lastIdentifiedPerson.id, text.trim());
-          showToast(`💬 Conversation saved for ${lastIdentifiedPerson.name}`, 'success');
+          setStatsVersion((v) => v + 1);
+          showToast(`Conversation saved for ${lastIdentifiedPerson.name}`, 'success');
         } catch (err) {
           console.error('Failed to store conversation:', err);
           showToast('Failed to save conversation', 'error');
         }
       }
-    }
-    setCurrentTranscript('');
-  }, [isAssistantActive, lastIdentifiedPerson, lastContextReminder, speak, showToast]);
+      setCurrentTranscript('');
+    },
+    [isAssistantActive, lastIdentifiedPerson, lastContextReminder, speak, showToast]
+  );
 
-  // Handle successful registration
-  const handleRegistered = useCallback((result) => {
-    showToast(`✅ ${result.person?.name || 'Person'} registered!`, 'success');
-  }, [showToast]);
+  const handleRegistered = useCallback(
+    (result) => {
+      setStatsVersion((v) => v + 1);
+      showToast(`${result.person?.name || 'Person'} registered!`, 'success');
+    },
+    [showToast]
+  );
 
-  // Toggle panels
   const togglePanel = (panel) => {
     setActivePanel((prev) => (prev === panel ? null : panel));
   };
 
   return (
     <div className="app-container" id="app">
-      {/* Header */}
+      {/* Top Header */}
       <header className="app-header">
         <div className="app-header__logo">
           <div className="app-header__icon" aria-hidden="true">
-            <Brain size={20} strokeWidth={2.2} />
+            <Brain size={19} strokeWidth={2.2} />
           </div>
           <div>
             <h1 className="app-header__title">RecallBuddy</h1>
-            <p className="app-header__subtitle">
-              Memory Assistant for Dementia Care
-              {serverStatus && (
-                <span
-                  className={`app-header__status-pill ${
-                    serverStatus === 'offline'
-                      ? 'app-header__status-pill--offline'
-                      : serverStatus.database === 'connected'
-                        ? 'app-header__status-pill--ok'
-                        : 'app-header__status-pill--warn'
-                  }`}
-                  title={
-                    serverStatus === 'offline'
-                      ? 'Backend server is unreachable'
-                      : `DB: ${serverStatus.database} | AI: ${serverStatus.llm}`
-                  }
-                >
-                  <span className="status-pill-dot" />
-                  {serverStatus === 'offline'
-                    ? 'Server Offline'
-                    : serverStatus.database === 'connected'
-                      ? 'DB Connected'
-                      : 'Local Persistence'}
-                </span>
-              )}
-            </p>
+            <p className="app-header__subtitle">Memory Assistant for Dementia Care</p>
           </div>
         </div>
 
-        <nav className="app-header__nav" aria-label="Primary">
+        {/* Centered Segmented Navigation */}
+        <nav className="segmented-nav" aria-label="Primary Navigation">
           <button
-            className={`nav-btn ${!isCameraEnabled ? 'nav-btn--off' : ''}`}
-            onClick={() => setIsCameraEnabled((prev) => !prev)}
-            id="nav-toggle-camera"
-            aria-pressed={isCameraEnabled}
-            title={isCameraEnabled ? 'Turn Off Main Camera' : 'Turn On Main Camera'}
+            className={`seg-btn ${activePanel === null ? 'seg-btn--active' : ''}`}
+            onClick={() => setActivePanel(null)}
+            aria-pressed={activePanel === null}
           >
-            {isCameraEnabled ? <Camera size={16} /> : <CameraOff size={16} />}
-            <span>{isCameraEnabled ? 'Camera On' : 'Camera Off'}</span>
+            <Eye size={15} />
+            <span>Live AR</span>
           </button>
+
           <button
-            className={`nav-btn ${activePanel === 'videocall' ? 'nav-btn--active' : ''}`}
+            className={`seg-btn ${activePanel === 'videocall' ? 'seg-btn--active' : ''}`}
             onClick={() => togglePanel('videocall')}
             id="nav-videocall"
             aria-pressed={activePanel === 'videocall'}
           >
-            <Video size={16} />
-            <span>Video Call{presence.onlineUsers.length > 0 ? ` (${presence.onlineUsers.length})` : ''}</span>
+            <Video size={15} />
+            <span>Video Call</span>
+            {presence.onlineUsers.length > 0 && (
+              <span className="seg-badge">{presence.onlineUsers.length}</span>
+            )}
           </button>
+
           <button
-            className={`nav-btn ${activePanel === 'register' ? 'nav-btn--active' : ''}`}
+            className={`seg-btn ${activePanel === 'register' ? 'seg-btn--active' : ''}`}
             onClick={() => togglePanel('register')}
             id="nav-register"
             aria-pressed={activePanel === 'register'}
           >
-            <UserPlus size={16} />
+            <UserPlus size={15} />
             <span>Register</span>
           </button>
+
           <button
-            className={`nav-btn ${activePanel === 'people' ? 'nav-btn--active' : ''}`}
+            className={`seg-btn ${activePanel === 'people' ? 'seg-btn--active' : ''}`}
             onClick={() => togglePanel('people')}
             id="nav-people"
             aria-pressed={activePanel === 'people'}
           >
-            <Users size={16} />
+            <Users size={15} />
             <span>People</span>
           </button>
         </nav>
+
+        {/* Right Controls */}
+        <div className="app-header__actions">
+          <button
+            className={`icon-pill-btn ${viewMode === 'patient' ? 'seg-btn--active' : ''}`}
+            onClick={() => {
+              setViewMode((prev) => (prev === 'patient' ? 'caregiver' : 'patient'));
+              setActivePanel(null);
+            }}
+            id="nav-toggle-viewmode"
+            title={viewMode === 'patient' ? 'Switch to Caregiver Studio' : 'Switch to Patient-First Home'}
+          >
+            <HeartHandshake size={15} />
+            <span>{viewMode === 'patient' ? 'Patient Mode' : 'Caregiver'}</span>
+          </button>
+
+          <button
+            className={`icon-pill-btn ${!isCameraEnabled ? 'icon-pill-btn--off' : ''}`}
+            onClick={() => setIsCameraEnabled((prev) => !prev)}
+            id="nav-toggle-camera"
+            aria-pressed={isCameraEnabled}
+            title={isCameraEnabled ? 'Turn Off Camera' : 'Turn On Camera'}
+          >
+            {isCameraEnabled ? <Camera size={15} /> : <CameraOff size={15} />}
+            <span>{isCameraEnabled ? 'Cam On' : 'Cam Off'}</span>
+          </button>
+
+          <button
+            className="icon-pill-btn"
+            onClick={toggleTheme}
+            id="nav-toggle-theme"
+            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} Theme`}
+          >
+            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+
+          {authUser ? (
+            <button
+              className="icon-pill-btn"
+              onClick={() => {
+                clearAuth();
+                setAuthUser(null);
+                setAuthToken('');
+                setDisplayName('Patient / User');
+                setRole('Patient');
+                setLastIdentifiedPerson(null);
+                setLastContextReminder('');
+                setStatsVersion((v) => v + 1);
+                showToast('Signed out', 'info');
+              }}
+              id="nav-signout"
+              title={`Signed in as ${authUser.displayName} (${authUser.role}) — Click to Sign Out`}
+            >
+              <LogOut size={15} />
+              <span>{authUser.displayName}</span>
+            </button>
+          ) : (
+            <button
+              className="icon-pill-btn"
+              onClick={() => setAuthModalOpen(true)}
+              id="nav-signin"
+              title="Sign In or Create Caregiver / Patient Account"
+            >
+              <LogIn size={15} />
+              <span>Sign In</span>
+            </button>
+          )}
+
+          {serverStatus && (
+            <span
+              className={`app-header__status-pill ${
+                serverStatus === 'offline'
+                  ? 'app-header__status-pill--offline'
+                  : serverStatus.database === 'connected'
+                    ? 'app-header__status-pill--ok'
+                    : 'app-header__status-pill--warn'
+              }`}
+              title={
+                serverStatus === 'offline'
+                  ? 'Backend server is unreachable'
+                  : `DB: ${serverStatus.database} | AI: ${serverStatus.llm}`
+              }
+            >
+              <span className="status-pill-dot" />
+              {serverStatus === 'offline'
+                ? 'Offline'
+                : serverStatus.database === 'connected'
+                  ? 'DB Connected'
+                  : 'Local Mode'}
+            </span>
+          )}
+        </div>
       </header>
 
-      {/* Main Content Area */}
-      <main className="main-content">
-        {/* Webcam + Face Detection */}
-        <WebcamView
-          isCameraEnabled={isCameraEnabled}
-          onFaceDetected={handleFaceDetected}
-          currentTranscript={currentTranscript}
-        />
-
-        {/* Speech Controls — bottom left of webcam */}
-        <SpeechControl
-          onTranscriptUpdate={handleTranscriptUpdate}
-          onConversationEnd={handleConversationEnd}
-          onAssistantTrigger={handleAssistantTrigger}
-          isAssistantActive={isAssistantActive}
-        />
-
-        {/* Side Panels */}
-        {activePanel === 'videocall' && (
-          <VideoCall
-            onClose={() => setActivePanel(null)}
+      {/* Main Workspace: Patient-First Home OR Caregiver Studio */}
+      {viewMode === 'patient' && activePanel === null ? (
+        <main className="main-content main-content--patient">
+          <PatientHome
             presence={presence}
-            initialRoomId={pendingCallRoomId}
-            onConsumedInitialRoom={() => setPendingCallRoomId(null)}
+            lastIdentifiedPerson={lastIdentifiedPerson}
+            lastContextReminder={lastContextReminder}
+            onOpenLiveAr={() => setViewMode('caregiver')}
+            onOpenVideoCall={() => setActivePanel('videocall')}
+            refreshTrigger={statsVersion}
+            onStartCallRoom={(roomSlug) => {
+              setPendingCallRoomId(roomSlug);
+              setActivePanel('videocall');
+            }}
           />
-        )}
+        </main>
+      ) : (
+        <main className="main-content">
+          <div className="stage-column">
+            <WebcamView
+              isCameraEnabled={isCameraEnabled && activePanel !== 'videocall' && activePanel !== 'register'}
+              onFaceDetected={handleFaceDetected}
+              currentTranscript={currentTranscript}
+            />
 
-        {activePanel === 'register' && (
-          <RegisterFace
-            onClose={() => setActivePanel(null)}
-            onRegistered={handleRegistered}
-          />
-        )}
+            <SpeechControl
+              onTranscriptUpdate={handleTranscriptUpdate}
+              onConversationEnd={handleConversationEnd}
+              onAssistantTrigger={handleAssistantTrigger}
+              isAssistantActive={isAssistantActive}
+            />
+          </div>
 
-        {activePanel === 'people' && (
-          <PeopleManager onClose={() => setActivePanel(null)} />
-        )}
-      </main>
+          {/* Right Column: Register / People Drawer OR Memory Companion */}
+          {activePanel === 'register' ? (
+            <RegisterFace
+              onClose={() => setActivePanel(null)}
+              onRegistered={handleRegistered}
+            />
+          ) : activePanel === 'people' ? (
+            <PeopleManager onClose={() => setActivePanel(null)} />
+          ) : (
+            <MemoryCompanion
+              lastIdentifiedPerson={lastIdentifiedPerson}
+              lastContextReminder={lastContextReminder}
+              onOpenRegister={() => setActivePanel('register')}
+              onOpenPeople={() => setActivePanel('people')}
+              refreshTrigger={statsVersion}
+            />
+          )}
+        </main>
+      )}
 
-      {/* Incoming Call Banner (Skype-style Ringing) */}
+      {activePanel === 'videocall' && (
+        <VideoCall
+          onClose={() => {
+            setActivePanel(null);
+            setStatsVersion((v) => v + 1);
+          }}
+          presence={presence}
+          initialRoomId={pendingCallRoomId}
+          onConsumedInitialRoom={() => setPendingCallRoomId(null)}
+          onPersonIdentified={handleFaceDetected}
+        />
+      )}
+
+      {authModalOpen && (
+        <AuthModal
+          onClose={() => setAuthModalOpen(false)}
+          onAuthenticated={(data) => {
+            setAuthUser(data.user);
+            setAuthToken(data.token);
+            setDisplayName(data.user.displayName);
+            setRole(data.user.role);
+            setLastIdentifiedPerson(null);
+            setLastContextReminder('');
+            setViewMode(data.user.role === 'Patient' ? 'patient' : 'caregiver');
+            setStatsVersion((v) => v + 1);
+            showToast(`Welcome, ${data.user.displayName}!`, 'success');
+          }}
+        />
+      )}
+
+      {/* Incoming Call Banner */}
       {presence.incomingCall && (
         <div className="incoming-call-banner" role="alertdialog" aria-label="Incoming Video Call">
           <div className="incoming-call-banner__info">
             <span className="incoming-call-banner__pulse" aria-hidden="true">
-              <PhoneIncoming size={22} />
+              <PhoneIncoming size={20} />
             </span>
             <div>
               <div className="incoming-call-banner__title">

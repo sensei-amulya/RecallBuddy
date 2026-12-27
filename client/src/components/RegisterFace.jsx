@@ -16,7 +16,7 @@ export default function RegisterFace({ onClose, onRegistered }) {
 
   const [name, setName] = useState('');
   const [relationship, setRelationship] = useState('Friend');
-  const [capturedDescriptor, setCapturedDescriptor] = useState(null);
+  const [capturedDescriptors, setCapturedDescriptors] = useState([]);
   const [captureScore, setCaptureScore] = useState(null);
   const [capturedImage, setCapturedImage] = useState(null);
   const [isCapturing, setIsCapturing] = useState(false);
@@ -24,28 +24,49 @@ export default function RegisterFace({ onClose, onRegistered }) {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
-  // Start a capture camera
+  // Start a capture camera (with retry for WebcamView hardware handoff & StrictMode)
   useEffect(() => {
+    let cancelled = false;
     let stream = null;
+    let retryTimer = null;
 
-    const startCamera = async () => {
+    const startCamera = async (attempt = 0) => {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: 320, height: 240, facingMode: 'user' },
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
           audio: false,
         });
+
+        if (cancelled) {
+          mediaStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        stream = mediaStream;
         if (videoRef.current) {
-          videoRef.current.srcObject = stream;
+          videoRef.current.srcObject = mediaStream;
           await videoRef.current.play();
         }
-      } catch {
-        setError('Cannot access camera for registration.');
+        if (!cancelled) {
+          setError('');
+        }
+      } catch (err) {
+        if (cancelled) return;
+        // Retry once after brief delay if main WebcamView is still releasing camera hardware
+        if (attempt < 2) {
+          retryTimer = setTimeout(() => startCamera(attempt + 1), 250);
+          return;
+        }
+        console.warn('Registration camera error:', err);
+        setError('Cannot access camera for registration. You can still upload a photo below.');
       }
     };
 
-    startCamera();
+    retryTimer = setTimeout(() => startCamera(0), 120);
 
     return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
       if (stream) {
         stream.getTracks().forEach((t) => t.stop());
       }
@@ -54,7 +75,14 @@ export default function RegisterFace({ onClose, onRegistered }) {
 
   // Capture face from video
   const captureFrame = async () => {
-    if (!videoRef.current || !areModelsLoaded()) return;
+    if (!areModelsLoaded()) {
+      setError('AI face models are still loading. Please wait a second and try again.');
+      return;
+    }
+    if (!videoRef.current || videoRef.current.readyState < 2) {
+      setError('Camera preview is not ready yet. Please wait a moment or upload a photo.');
+      return;
+    }
 
     setIsCapturing(true);
     setError('');
@@ -74,7 +102,7 @@ export default function RegisterFace({ onClose, onRegistered }) {
         return;
       }
 
-      setCapturedDescriptor(detection.descriptor);
+      setCapturedDescriptors((prev) => [...prev.slice(-4), detection.descriptor]);
       setCaptureScore(Math.round(detection.detection.score * 100));
 
       // Draw captured face preview
@@ -130,7 +158,7 @@ export default function RegisterFace({ onClose, onRegistered }) {
         return;
       }
 
-      setCapturedDescriptor(detection.descriptor);
+      setCapturedDescriptors((prev) => [...prev.slice(-4), detection.descriptor]);
       setCaptureScore(Math.round(detection.detection.score * 100));
       setCapturedImage(dataUrl);
     } catch (err) {
@@ -148,7 +176,7 @@ export default function RegisterFace({ onClose, onRegistered }) {
       setError('Please enter a name.');
       return;
     }
-    if (!capturedDescriptor) {
+    if (capturedDescriptors.length === 0) {
       setError('Please capture a face first.');
       return;
     }
@@ -157,21 +185,25 @@ export default function RegisterFace({ onClose, onRegistered }) {
     setError('');
 
     try {
-      const embedding = descriptorToArray(capturedDescriptor);
-      const result = await registerFace(name.trim(), embedding, relationship);
+      const embeddings = capturedDescriptors.map((d) => descriptorToArray(d));
+      const result = await registerFace(
+        name.trim(),
+        embeddings.length === 1 ? embeddings[0] : embeddings,
+        relationship
+      );
 
-      setSuccess(`✅ ${name} registered successfully!`);
+      setSuccess(`✅ ${name} registered with ${embeddings.length} angle${embeddings.length > 1 ? 's' : ''}!`);
       onRegistered?.(result);
 
       // Reset form after brief delay
       setTimeout(() => {
         setName('');
-        setCapturedDescriptor(null);
+        setCapturedDescriptors([]);
         setCapturedImage(null);
         setSuccess('');
       }, 2000);
     } catch (err) {
-      setError('Registration failed. Is the backend server running?');
+      setError(err?.message || 'Registration failed. Is the backend server running?');
       console.error(err);
     } finally {
       setIsRegistering(false);
@@ -220,8 +252,14 @@ export default function RegisterFace({ onClose, onRegistered }) {
               disabled={isCapturing}
               style={{ flex: 1, justifyContent: 'center' }}
             >
-              {capturedDescriptor ? <RefreshCw size={15} /> : <Camera size={15} />}
-              <span>{isCapturing ? 'Detecting...' : capturedDescriptor ? 'Recapture' : 'Capture Face'}</span>
+              {capturedDescriptors.length > 0 ? <RefreshCw size={15} /> : <Camera size={15} />}
+              <span>
+                {isCapturing
+                  ? 'Detecting...'
+                  : capturedDescriptors.length > 0
+                    ? `Add Angle (${capturedDescriptors.length}/5)`
+                    : 'Capture Face'}
+              </span>
             </button>
             <button
               className="btn-secondary icon-inline"
@@ -239,11 +277,11 @@ export default function RegisterFace({ onClose, onRegistered }) {
               onChange={handleFileUpload}
               style={{ display: 'none' }}
             />
-            {capturedDescriptor && (
+            {capturedDescriptors.length > 0 && (
               <button
                 className="btn-secondary"
                 onClick={() => {
-                  setCapturedDescriptor(null);
+                  setCapturedDescriptors([]);
                   setCaptureScore(null);
                   setCapturedImage(null);
                 }}
@@ -255,9 +293,9 @@ export default function RegisterFace({ onClose, onRegistered }) {
             )}
           </div>
 
-          {capturedDescriptor && (
+          {capturedDescriptors.length > 0 && (
             <p className="form-hint" style={{ marginTop: '6px', color: 'var(--accent-secondary)' }}>
-              ✅ Face captured — 128-dim embedding ready{captureScore ? ` (${captureScore}% confidence)` : ''}
+              ✅ {capturedDescriptors.length} angle{capturedDescriptors.length > 1 ? 's' : ''} captured — 128-dim embedding ready{captureScore ? ` (${captureScore}% confidence)` : ''}
             </p>
           )}
         </div>
@@ -306,10 +344,16 @@ export default function RegisterFace({ onClose, onRegistered }) {
             </div>
           )}
 
+          {capturedDescriptors.length === 0 && name.trim() && (
+            <p className="form-hint">
+              Click <strong>Capture Face</strong> (or <strong>Upload</strong>) above to enable registration.
+            </p>
+          )}
+
           <button
             className="btn-primary"
             onClick={handleRegister}
-            disabled={!capturedDescriptor || !name.trim() || isRegistering}
+            disabled={capturedDescriptors.length === 0 || !name.trim() || isRegistering}
           >
             {isRegistering ? (
               <>

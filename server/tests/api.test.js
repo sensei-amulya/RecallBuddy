@@ -210,5 +210,13 @@ describe('RecallBuddy API (in-memory mode)', () => {
 
     const delCall = await fetch(`${baseUrl}/api/calls/${created.id}`, { method: 'DELETE' });
     assert.equal(delCall.status, 200);
+
+    const statsRes = await fetch(`${baseUrl}/api/stats`);
+    assert.equal(statsRes.status, 200);
+    const stats = await statsRes.json();
+    assert.equal(typeof stats.totalPeople, 'number');
+    assert.equal(typeof stats.totalConversations, 'number');
+    assert.equal(typeof stats.totalCalls, 'number');
+    assert.ok(Array.isArray(stats.recentPeople));
   });
 });

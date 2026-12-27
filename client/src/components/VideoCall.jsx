@@ -24,22 +24,39 @@ import {
   Trash2,
   Dices,
   X,
+  Volume2,
+  UserPlus,
 } from 'lucide-react';
 import { detectFaces, drawDetections, descriptorToArray, getEmotionData } from '../services/faceDetection';
-import { identifyFace, storeConversation, getCallHistory, saveCallRecord, deleteCallRecord } from '../services/api';
+import {
+  identifyFace,
+  registerFace,
+  storeConversation,
+  transcribeAudioChunk,
+  getCallHistory,
+  saveCallRecord,
+  deleteCallRecord,
+} from '../services/api';
 import useWebRTC from '../hooks/useWebRTC';
 import useSpeechRecognition from '../hooks/useSpeechRecognition';
+import useSpeechSynthesis from '../hooks/useSpeechSynthesis';
 import OverlayUI from './OverlayUI';
 
 function RemoteVideoTile({ peer, videoRef, arCanvasRef, enableArOverlay, identifiedPeople, emotionData, isPrimary }) {
   const internalRef = useRef(null);
   const resolvedRef = isPrimary ? videoRef : internalRef;
+  const [autoplayMuted, setAutoplayMuted] = useState(false);
 
   useEffect(() => {
     const el = resolvedRef.current;
     if (el && peer.stream) {
       el.srcObject = peer.stream;
-      el.play().catch(() => {});
+      el.play().catch(() => {
+        // Browser autoplay policy blocked unmuted playback — mute and retry so video still shows
+        el.muted = true;
+        setAutoplayMuted(true);
+        el.play().catch(() => {});
+      });
     }
   }, [peer.stream, resolvedRef]);
 
@@ -58,12 +75,39 @@ function RemoteVideoTile({ peer, videoRef, arCanvasRef, enableArOverlay, identif
           )}
         </>
       )}
-      <div className="remote-tile__badge">{peer.name || 'Participant'}</div>
+      <div className="remote-tile__badge">
+        {peer.name || 'Participant'}
+        {autoplayMuted && (
+          <button
+            onClick={() => {
+              const el = resolvedRef.current;
+              if (el) {
+                el.muted = false;
+                el.play().catch(() => {});
+                setAutoplayMuted(false);
+              }
+            }}
+            style={{
+              marginLeft: '8px',
+              background: 'var(--brand-primary)',
+              color: 'var(--brand-primary-ink)',
+              border: 'none',
+              borderRadius: '4px',
+              padding: '2px 6px',
+              fontSize: '0.68rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            Tap to Unmute
+          </button>
+        )}
+      </div>
     </div>
   );
 }
 
-export default function VideoCall({ onClose, presence, initialRoomId = null, onConsumedInitialRoom }) {
+export default function VideoCall({ onClose, presence, initialRoomId = null, onConsumedInitialRoom, onPersonIdentified }) {
   const {
     socketRef,
     isConnected,
@@ -104,6 +148,7 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
     clearTranscript,
   } = useSpeechRecognition();
 
+  const { speak, stop: stopSpeaking } = useSpeechSynthesis();
   const [lobbyTab, setLobbyTab] = useState('contacts'); // 'contacts' | 'history'
   const [roomId, setRoomId] = useState(initialRoomId || 'caregiver-room');
   const [enableArOverlay, setEnableArOverlay] = useState(true);
@@ -114,6 +159,13 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
   const [historyLoading, setHistoryLoading] = useState(false);
   const [identifiedPeople, setIdentifiedPeople] = useState([]);
   const [emotionData, setEmotionData] = useState([]);
+  const [savedChunksCount, setSavedChunksCount] = useState(0);
+  const [unknownEmbedding, setUnknownEmbedding] = useState(null);
+  const [quickRegOpen, setQuickRegOpen] = useState(false);
+  const [quickRegName, setQuickRegName] = useState('');
+  const [quickRegRel, setQuickRegRel] = useState('Family');
+  const [quickRegSaving, setQuickRegSaving] = useState(false);
+  const [dualCaptions, setDualCaptions] = useState([]); // [{ speaker, text, timestamp }]
 
   const localVideoRef = useRef(null);
   const primaryRemoteVideoRef = useRef(null);
@@ -123,7 +175,13 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
   const identifiedNamesSetRef = useRef(new Set());
   const callStartedAtRef = useRef(null);
   const transcriptRef = useRef('');
+  const lastSavedOffsetRef = useRef(0);
   const autoJoinedRef = useRef(null);
+  const onPersonIdentifiedRef = useRef(onPersonIdentified);
+
+  useEffect(() => {
+    onPersonIdentifiedRef.current = onPersonIdentified;
+  }, [onPersonIdentified]);
 
   useEffect(() => {
     transcriptRef.current = transcript;
@@ -154,11 +212,157 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
       setRoomId(cleanRoom);
       identifiedNamesSetRef.current = new Set();
       callStartedAtRef.current = Date.now();
+      lastSavedOffsetRef.current = 0;
+      setSavedChunksCount(0);
+      setUnknownEmbedding(null);
+      setQuickRegOpen(false);
+      setDualCaptions([]);
       clearTranscript();
       await joinRoom(cleanRoom, displayName);
+      if (speechSupported) {
+        startListening();
+      }
+      setCaptionsEnabled(true);
     },
-    [roomId, displayName, joinRoom, clearTranscript]
+    [roomId, displayName, joinRoom, clearTranscript, speechSupported, startListening]
   );
+
+  // Listen for remote speaker's dual-speaker transcript events
+  useEffect(() => {
+    const socket = socketRef.current;
+    if (!inCall || !socket) return undefined;
+
+    const handleRemoteTranscript = async ({ speaker, text, timestamp }) => {
+      if (!text) return;
+      const label = speaker || 'Caller';
+      setDualCaptions((prev) => [...prev.slice(-14), { speaker: label, text, timestamp: timestamp || new Date().toISOString() }]);
+      const primaryPerson = identifiedPeopleRef.current.find((p) => p.isIdentified && p.person?.id)?.person;
+      if (primaryPerson?.id) {
+        await storeConversation(primaryPerson.id, `[${label}]: ${text}`).catch(() => {});
+        setSavedChunksCount((c) => c + 1);
+      }
+    };
+
+    socket.on('room:transcript', handleRemoteTranscript);
+    return () => socket.off('room:transcript', handleRemoteTranscript);
+  }, [inCall, socketRef]);
+
+  // Background conversation chunking every 15 seconds while in a call (local speaker -> room + store)
+  useEffect(() => {
+    if (!inCall) return undefined;
+    const interval = setInterval(async () => {
+      const fullText = transcriptRef.current || '';
+      const newChunk = fullText.slice(lastSavedOffsetRef.current).trim();
+      const primaryPerson = identifiedPeopleRef.current.find((p) => p.isIdentified && p.person?.id)?.person;
+      if (newChunk.length >= 8) {
+        lastSavedOffsetRef.current = fullText.length;
+        const speakerLabel = `${displayName} (${role})`;
+        setDualCaptions((prev) => [
+          ...prev.slice(-14),
+          { speaker: speakerLabel, text: newChunk, timestamp: new Date().toISOString() },
+        ]);
+        socketRef.current?.emit('room:transcript', {
+          speaker: displayName,
+          role,
+          text: newChunk,
+        });
+        if (primaryPerson?.id) {
+          try {
+            await storeConversation(primaryPerson.id, `[${speakerLabel}]: ${newChunk}`);
+            setSavedChunksCount((c) => c + 1);
+          } catch (err) {
+            console.warn('Background chunk save failed:', err);
+          }
+        }
+      }
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [inCall, displayName, role, socketRef]);
+
+  // Server-side STT capture for remote caller audio stream when captions are enabled
+  useEffect(() => {
+    const primaryPeer = remotePeers[0];
+    if (!inCall || !captionsEnabled || !primaryPeer?.stream || typeof MediaRecorder === 'undefined') {
+      return undefined;
+    }
+
+    const audioTracks = primaryPeer.stream.getAudioTracks();
+    if (!audioTracks || audioTracks.length === 0) return undefined;
+
+    let recorder = null;
+    let cycleTimer = null;
+    let cancelled = false;
+    const audioStream = new MediaStream(audioTracks);
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+
+    const startCycle = () => {
+      if (cancelled) return;
+      try {
+        recorder = mimeType ? new MediaRecorder(audioStream, { mimeType }) : new MediaRecorder(audioStream);
+
+        recorder.ondataavailable = async (event) => {
+          if (cancelled || !event.data || event.data.size < 1000) return;
+          try {
+            const base64 = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(String(reader.result || '').split(',')[1] || '');
+              reader.onerror = reject;
+              reader.readAsDataURL(event.data);
+            });
+            if (!base64 || cancelled) return;
+            const primaryPerson = identifiedPeopleRef.current.find((p) => p.isIdentified && p.person?.id)?.person;
+            const res = await transcribeAudioChunk({
+              audioBase64: base64,
+              mimeType: event.data.type || 'audio/webm',
+              speaker: primaryPeer.name || 'Caller',
+              personId: primaryPerson?.id,
+            });
+            if (res?.text && !cancelled) {
+              setDualCaptions((prev) => [
+                ...prev.slice(-14),
+                { speaker: res.speaker, text: res.text, timestamp: new Date().toISOString() },
+              ]);
+            }
+          } catch {
+            // Ignore transient STT failures
+          }
+        };
+
+        recorder.onstop = () => {
+          if (!cancelled) {
+            startCycle();
+          }
+        };
+
+        recorder.start();
+        cycleTimer = setTimeout(() => {
+          if (recorder && recorder.state === 'recording') {
+            try {
+              recorder.stop();
+            } catch {
+              // Ignore
+            }
+          }
+        }, 12000);
+      } catch {
+        // Ignore MediaRecorder unsupported stream errors
+      }
+    };
+
+    startCycle();
+
+    return () => {
+      cancelled = true;
+      if (cycleTimer) clearTimeout(cycleTimer);
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+  }, [inCall, captionsEnabled, remotePeers]);
 
   // Auto-join when opened via accepted invite or incoming call
   useEffect(() => {
@@ -179,36 +383,35 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
 
   // Toggle live captions
   const toggleCaptions = () => {
-    if (!speechSupported) return;
     if (captionsEnabled) {
-      stopListening();
+      if (speechSupported) stopListening();
       setCaptionsEnabled(false);
     } else {
-      startListening();
+      if (speechSupported) startListening();
       setCaptionsEnabled(true);
     }
   };
 
-  // Hang up, save conversation & call history
+  // Hang up, flush remaining transcript chunk & save call history
   const handleEndCall = useCallback(async () => {
+    stopSpeaking();
     if (captionsEnabled) {
       stopListening();
       setCaptionsEnabled(false);
     }
 
-    const finalTranscript = transcriptRef.current.trim();
-    const identifiedList = identifiedPeopleRef.current;
+    const fullTranscript = transcriptRef.current.trim();
+    const unsavedTail = fullTranscript.slice(lastSavedOffsetRef.current).trim();
+    const primaryPerson = identifiedPeopleRef.current.find((p) => p.isIdentified && p.person?.id)?.person;
     const durationSec = callStartedAtRef.current
       ? Math.max(1, Math.round((Date.now() - callStartedAtRef.current) / 1000))
       : 0;
 
-    if (identifiedList.length > 0 && finalTranscript) {
-      const person = identifiedList[0]?.person;
-      if (person?.id) {
-        await storeConversation(person.id, `[Video Call]: ${finalTranscript}`).catch((err) =>
-          console.error('Failed to save call conversation:', err)
-        );
-      }
+    if (primaryPerson?.id && unsavedTail) {
+      lastSavedOffsetRef.current = fullTranscript.length;
+      await storeConversation(primaryPerson.id, `[Video Call]: ${unsavedTail}`).catch((err) =>
+        console.error('Failed to save final call chunk:', err)
+      );
     }
 
     if (callStartedAtRef.current) {
@@ -220,7 +423,7 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
         endedAt: new Date().toISOString(),
         durationSec,
         identifiedNames: Array.from(identifiedNamesSetRef.current),
-        transcriptSummary: finalTranscript.slice(0, 500),
+        transcriptSummary: fullTranscript.slice(-500),
       }).catch((err) => console.warn('Failed to save call history:', err));
     }
 
@@ -230,7 +433,7 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
     setEmotionData([]);
     clearTranscript();
     leaveRoom();
-  }, [captionsEnabled, stopListening, roomId, displayName, remotePeers, clearTranscript, leaveRoom]);
+  }, [stopSpeaking, captionsEnabled, stopListening, roomId, displayName, remotePeers, clearTranscript, leaveRoom]);
 
   // AR Face Detection loop on primary remote video (or local video if solo)
   useEffect(() => {
@@ -278,14 +481,18 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
           const identified = results.map((res, i) => {
             if (res.identified && res.person?.name) {
               identifiedNamesSetRef.current.add(res.person.name);
+              onPersonIdentifiedRef.current?.(res);
             }
             return {
               detection: detections[i],
+              embedding: descriptorToArray(detections[i].descriptor),
               person: res.person,
               contextReminder: res.contextReminder,
               isIdentified: res.identified,
             };
           });
+          const firstUnknown = identified.find((p) => !p.isIdentified && p.embedding);
+          setUnknownEmbedding(firstUnknown ? firstUnknown.embedding : null);
           identifiedPeopleRef.current = identified;
           setIdentifiedPeople(identified);
         }
@@ -312,11 +519,46 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
     };
   }, [inCall, enableArOverlay]);
 
-  const handleSendChat = (e) => {
+  const handleSendChat = async (e) => {
     e.preventDefault();
     if (!chatInput.trim()) return;
-    sendChatMessage(chatInput);
+    const text = chatInput.trim();
+    sendChatMessage(text);
     setChatInput('');
+
+    const primaryPerson = identifiedPeopleRef.current.find((p) => p.isIdentified && p.person?.id)?.person;
+    if (primaryPerson?.id) {
+      await storeConversation(primaryPerson.id, `[Call Chat]: ${text}`).catch(() => {});
+      setSavedChunksCount((c) => c + 1);
+    }
+  };
+
+  const handleQuickRegisterCaller = async (e) => {
+    e.preventDefault();
+    if (!unknownEmbedding || !quickRegName.trim() || quickRegSaving) return;
+    setQuickRegSaving(true);
+    try {
+      await registerFace(quickRegName.trim(), unknownEmbedding, quickRegRel);
+      const res = await identifyFace(unknownEmbedding, transcriptRef.current || 'Video call session');
+      if (res?.identified && res.person) {
+        identifiedNamesSetRef.current.add(res.person.name);
+        onPersonIdentifiedRef.current?.(res);
+        const updated = identifiedPeopleRef.current.map((item) =>
+          !item.isIdentified
+            ? { ...item, isIdentified: true, person: res.person, contextReminder: res.contextReminder }
+            : item
+        );
+        identifiedPeopleRef.current = updated;
+        setIdentifiedPeople(updated);
+      }
+      setUnknownEmbedding(null);
+      setQuickRegOpen(false);
+      setQuickRegName('');
+    } catch (err) {
+      console.warn('Quick register caller failed:', err);
+    } finally {
+      setQuickRegSaving(false);
+    }
   };
 
   const formatDuration = (sec) => {
@@ -563,6 +805,80 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
                 )}
               </div>
 
+              {/* Prominent 50-Word Caller Context Card */}
+              {identifiedPeople.find((p) => p.isIdentified && p.person) && (() => {
+                const active = identifiedPeople.find((p) => p.isIdentified && p.person);
+                return (
+                  <div className="call-context-card" role="status" aria-live="polite">
+                    <div className="call-context-card__header">
+                      <div>
+                        <div className="call-context-card__name">
+                          {active.person.name}
+                          {active.person.relationship ? ` · ${active.person.relationship}` : ''}
+                        </div>
+                        <div className="call-context-card__meta">
+                          Met {active.person.meetingCount || 1}x
+                          {savedChunksCount > 0 ? ` · ${savedChunksCount} memory chunk${savedChunksCount > 1 ? 's' : ''} saved` : ''}
+                        </div>
+                      </div>
+                      <button
+                        className="face-label__speak-btn"
+                        onClick={() => speak(active.contextReminder || active.person.name)}
+                        title="Read context aloud"
+                        aria-label="Read caller context aloud"
+                      >
+                        <Volume2 size={14} />
+                      </button>
+                    </div>
+                    <p className="call-context-card__body">{active.contextReminder}</p>
+                  </div>
+                );
+              })()}
+
+              {/* Unknown-Caller Quick Register Prompt */}
+              {unknownEmbedding && !identifiedPeople.some((p) => p.isIdentified) && (
+                <div className="call-quick-register" role="region" aria-label="Register Unknown Caller">
+                  {!quickRegOpen ? (
+                    <button
+                      className="btn btn--primary icon-inline"
+                      onClick={() => setQuickRegOpen(true)}
+                      id="btn-quick-register-caller"
+                    >
+                      <UserPlus size={15} />
+                      <span>Unknown Caller · Register This Caller</span>
+                    </button>
+                  ) : (
+                    <form className="quick-register-form" onSubmit={handleQuickRegisterCaller}>
+                      <input
+                        type="text"
+                        className="form-input"
+                        placeholder="Caller's name"
+                        value={quickRegName}
+                        onChange={(e) => setQuickRegName(e.target.value)}
+                        required
+                      />
+                      <select
+                        className="form-select"
+                        value={quickRegRel}
+                        onChange={(e) => setQuickRegRel(e.target.value)}
+                      >
+                        <option value="Family">Family</option>
+                        <option value="Friend">Friend</option>
+                        <option value="Doctor">Doctor</option>
+                        <option value="Caregiver">Caregiver</option>
+                        <option value="Other">Other</option>
+                      </select>
+                      <button type="submit" className="btn btn--primary" disabled={quickRegSaving || !quickRegName.trim()}>
+                        {quickRegSaving ? 'Saving...' : 'Save'}
+                      </button>
+                      <button type="button" className="btn btn--secondary" onClick={() => setQuickRegOpen(false)}>
+                        Cancel
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
               {/* Self Video PiP */}
               <div className="pip-stream-wrapper">
                 {!isVideoOff ? (
@@ -585,11 +901,22 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
                 </div>
               </div>
 
-              {/* Live Captions Bar */}
+              {/* Live Dual-Speaker Captions Bar */}
               {captionsEnabled && (
                 <div className="call-captions-bar" role="status" aria-live="polite">
                   <span>📝 </span>
-                  <span>{interimTranscript || transcript.slice(-140) || 'Listening for speech...'}</span>
+                  {interimTranscript ? (
+                    <span>
+                      <strong>{displayName}:</strong> {interimTranscript}
+                    </span>
+                  ) : dualCaptions.length > 0 ? (
+                    <span>
+                      <strong>{dualCaptions[dualCaptions.length - 1].speaker}:</strong>{' '}
+                      {dualCaptions[dualCaptions.length - 1].text.slice(-140)}
+                    </span>
+                  ) : (
+                    <span>{transcript.slice(-140) || 'Listening for speech (Patient & Caller)...'}</span>
+                  )}
                 </div>
               )}
 
@@ -635,17 +962,15 @@ export default function VideoCall({ onClose, presence, initialRoomId = null, onC
                   <Sparkles size={19} />
                 </button>
 
-                {speechSupported && (
-                  <button
-                    className={`control-btn ${captionsEnabled ? 'control-btn--active' : ''}`}
-                    onClick={toggleCaptions}
-                    title="Toggle Live Captions & Memory Logging"
-                    aria-label="Toggle Live Captions"
-                    id="btn-toggle-captions"
-                  >
-                    <Captions size={20} />
-                  </button>
-                )}
+                <button
+                  className={`control-btn ${captionsEnabled ? 'control-btn--active' : ''}`}
+                  onClick={toggleCaptions}
+                  title="Toggle Live Captions & Memory Logging"
+                  aria-label="Toggle Live Captions"
+                  id="btn-toggle-captions"
+                >
+                  <Captions size={20} />
+                </button>
 
                 <button
                   className={`control-btn ${chatOpen ? 'control-btn--active' : ''}`}

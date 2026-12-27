@@ -83,9 +83,9 @@ export function drawDetections(canvas, detections, displaySize, identifiedPeople
     const box = detection.detection.box;
     const identified = identifiedPeople[index];
 
-    // Choose color based on identification (Clinical Sage for known, Coral Red for unknown)
-    const color = identified?.person ? 'rgba(45, 212, 191, 0.9)' : 'rgba(239, 68, 68, 0.78)';
-    const glowColor = identified?.person ? 'rgba(45, 212, 191, 0.25)' : 'rgba(239, 68, 68, 0.2)';
+    // Choose color based on identification (Sky Blue for known, Coral Red for unknown)
+    const color = identified?.person ? 'rgba(56, 189, 248, 0.92)' : 'rgba(248, 113, 113, 0.82)';
+    const glowColor = identified?.person ? 'rgba(56, 189, 248, 0.25)' : 'rgba(248, 113, 113, 0.2)';
 
     // Outer glow
     ctx.shadowColor = glowColor;
@@ -130,7 +130,7 @@ export function drawDetections(canvas, detections, displaySize, identifiedPeople
 
     // Draw thin connecting lines between corners (dotted)
     ctx.setLineDash([4, 6]);
-    ctx.strokeStyle = identified?.person ? 'rgba(45, 212, 191, 0.28)' : 'rgba(239, 68, 68, 0.22)';
+    ctx.strokeStyle = identified?.person ? 'rgba(56, 189, 248, 0.28)' : 'rgba(248, 113, 113, 0.22)';
     ctx.lineWidth = 1;
     ctx.strokeRect(box.x, box.y, box.width, box.height);
     ctx.setLineDash([]);

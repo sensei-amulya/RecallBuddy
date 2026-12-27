@@ -2,6 +2,13 @@ const mongoose = require('mongoose');
 
 
 const personSchema = new mongoose.Schema({
+  // Scope records to a patient/care-circle
+  patientId: {
+    type: String,
+    default: 'default',
+    index: true,
+  },
+
   // Display name of the person
   name: {
     type: String,
@@ -9,7 +16,7 @@ const personSchema = new mongoose.Schema({
     trim: true,
   },
 
-  // Face descriptor embedding (128-dimensional vector from face-api.js)
+  // Primary face descriptor embedding (128-dimensional vector from face-api.js)
   embeddings: {
     type: [Number],
     required: true,
@@ -17,6 +24,12 @@ const personSchema = new mongoose.Schema({
       validator: (arr) => arr.length === 128,
       message: 'Embeddings must be a 128-dimensional vector',
     },
+  },
+
+  // Additional angle descriptors (up to 10 128-dim vectors)
+  angleEmbeddings: {
+    type: [[Number]],
+    default: [],
   },
 
   // Array of conversation logs with this person

@@ -97,6 +97,10 @@ export default function useWebRTC(socketRef) {
 
       if (stream) {
         stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      } else {
+        // Ensure we can still receive remote video/audio even without a local camera
+        pc.addTransceiver('video', { direction: 'recvonly' });
+        pc.addTransceiver('audio', { direction: 'recvonly' });
       }
 
       pc.onicecandidate = (event) => {
@@ -109,14 +113,17 @@ export default function useWebRTC(socketRef) {
       };
 
       pc.ontrack = (event) => {
-        const [remoteStream] = event.streams;
-        if (!remoteStream) return;
+        const remoteStream = event.streams?.[0] || new MediaStream([event.track]);
 
         setRemotePeers((prev) => {
           const name = peerNamesRef.current.get(targetSocketId) || 'Participant';
           const exists = prev.find((p) => p.id === targetSocketId);
           if (exists) {
-            return prev.map((p) => (p.id === targetSocketId ? { ...p, stream: remoteStream, name } : p));
+            const merged = new MediaStream(exists.stream.getTracks());
+            if (!merged.getTracks().some((t) => t.id === event.track.id)) {
+              merged.addTrack(event.track);
+            }
+            return prev.map((p) => (p.id === targetSocketId ? { ...p, stream: merged, name } : p));
           }
           return [...prev, { id: targetSocketId, name, stream: remoteStream }];
         });
@@ -161,7 +168,6 @@ export default function useWebRTC(socketRef) {
 
     const handleIncomingCall = async ({ signal, from, callerName }) => {
       const stream = localStreamRef.current;
-      if (!stream) return;
 
       let pc = peerConnectionsRef.current.get(from);
       if (!pc) {

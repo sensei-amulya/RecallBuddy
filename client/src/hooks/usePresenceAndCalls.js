@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { io } from 'socket.io-client';
+import { getAuthToken } from '../services/api';
 
 const SOCKET_SERVER_URL = import.meta.env.VITE_API_URL || window.location.origin;
 
@@ -31,7 +32,11 @@ function playGentleRingtone() {
   }
 }
 
-export default function usePresenceAndCalls(initialName = 'Patient / User', initialRole = 'Patient') {
+export default function usePresenceAndCalls(
+  initialName = 'Patient / User',
+  initialRole = 'Patient',
+  authToken = ''
+) {
   const socketRef = useRef(null);
   const [mySocketId, setMySocketId] = useState(null);
   const [isConnected, setIsConnected] = useState(false);
@@ -44,10 +49,12 @@ export default function usePresenceAndCalls(initialName = 'Patient / User', init
   const [inviteStatusMessage, setInviteStatusMessage] = useState('');
 
   useEffect(() => {
+    const token = authToken || getAuthToken();
     const socket = io(SOCKET_SERVER_URL, {
       transports: ['websocket', 'polling'],
       reconnectionAttempts: 10,
       timeout: 10000,
+      ...(token ? { auth: { token } } : {}),
     });
     socketRef.current = socket;
 
@@ -90,9 +97,9 @@ export default function usePresenceAndCalls(initialName = 'Patient / User', init
       socket.disconnect();
       socketRef.current = null;
     };
-    // Only connect once on mount; profile updates emit via dedicated effect below
+    // Reconnect when authToken changes so Socket.IO handshake carries updated JWT
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authToken]);
 
   useEffect(() => {
     if (socketRef.current?.connected) {

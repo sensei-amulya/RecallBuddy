@@ -8,7 +8,10 @@ const { Server } = require('socket.io');
 require('dotenv').config();
 
 const apiRoutes = require('./routes/api');
-const { isLlmConfigured } = require('./services/llmService');
+const authRoutes = require('./routes/auth');
+const { isLlmConfigured, getLlmStatus } = require('./services/llmService');
+const { isSttConfigured } = require('./services/sttService');
+const { isAuthRequired } = require('./utils/auth');
 const logger = require('./utils/logger');
 const requestContext = require('./middleware/requestContext');
 const { createRateLimiter } = require('./middleware/rateLimit');
@@ -18,7 +21,35 @@ const { attachSignaling } = require('./services/signalingService');
 const app = express();
 const httpServer = createServer(app);
 const PORT = process.env.PORT || 5000;
-const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const RAW_CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const CORS_ORIGIN =
+  RAW_CORS_ORIGIN === '*'
+    ? '*'
+    : RAW_CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+
+if (process.env.NODE_ENV === 'production') {
+  if (RAW_CORS_ORIGIN === '*') {
+    logger.warn('cors_wildcard_in_production', { message: 'Set CORS_ORIGIN to explicit domain(s) in production' });
+  }
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
+    logger.warn('jwt_secret_missing', { message: 'Set JWT_SECRET (>= 16 chars) in production' });
+  }
+}
+
+// Trust reverse proxy (Render/Railway/Fly/Nginx) when enabled or in production
+if (process.env.TRUST_PROXY === 'true' || process.env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
+
+// Optional HTTPS enforcement behind reverse proxy
+if (process.env.HTTPS_REDIRECT === 'true') {
+  app.use((req, res, next) => {
+    if (req.headers['x-forwarded-proto'] === 'http') {
+      return res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
+    }
+    return next();
+  });
+}
 
 // Disable Express fingerprint header
 app.disable('x-powered-by');
@@ -55,6 +86,7 @@ const apiLimiter = createRateLimiter({
 });
 
 // API Routes
+app.use('/api/auth', apiLimiter, authRoutes);
 app.use('/api', apiLimiter, apiRoutes);
 app.use('/api/{*splat}', apiNotFoundHandler);
 
@@ -67,6 +99,10 @@ app.get('/health', (req, res) => {
     uptime: Math.round(process.uptime()),
     database: dbConnected ? 'connected' : 'in-memory',
     llm: isLlmConfigured() ? 'configured' : 'fallback',
+    llmProviders: getLlmStatus().providers,
+    stt: isSttConfigured() ? 'configured' : 'browser-only',
+    authRequired: isAuthRequired(),
+    turnConfigured: Boolean(process.env.TURN_URL),
   });
 });
 

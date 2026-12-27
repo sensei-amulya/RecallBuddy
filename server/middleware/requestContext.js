@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const logger = require('../utils/logger');
+const metricsService = require('../services/metricsService');
 
 /**
  * Attach a correlation ID (`X-Request-Id`) and log completed requests.
@@ -17,6 +18,7 @@ function requestContext(req, res, next) {
   const start = process.hrtime.bigint();
   res.on('finish', () => {
     const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
+    metricsService.recordHttpRequest(res.statusCode, durationMs);
     if (req.path === '/health' && res.statusCode < 400) return;
     logger.info('http_request', {
       requestId,

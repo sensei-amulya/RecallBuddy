@@ -4,8 +4,10 @@ const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Person = require('../models/Person');
 const logger = require('../utils/logger');
+const { cosineSimilarity, getPersonEmbeddings } = require('../utils/similarity');
 
 const DEFAULT_STORE_PATH = path.resolve(__dirname, '../data/people.json');
+const MAX_ANGLE_EMBEDDINGS = 10;
 
 class PersonStore {
   constructor(storePath = process.env.FALLBACK_STORE_PATH || DEFAULT_STORE_PATH) {
@@ -46,61 +48,80 @@ class PersonStore {
   formatSummary(person) {
     const plain = person.toObject ? person.toObject() : { ...person };
     const id = (plain._id || plain.tempId || plain.id || '').toString();
+    const angleCount = getPersonEmbeddings(plain).length;
     delete plain.embeddings;
+    delete plain.angleEmbeddings;
     return {
       ...plain,
       _id: id,
       id,
+      angleCount,
     };
   }
 
-  async getAllWithEmbeddings() {
+  async getAllWithEmbeddings(patientId = null) {
+    const filter = patientId ? { patientId } : {};
     if (this.isDbConnected()) {
       try {
-        return await Person.find({})
-          .select('name relationship summary lastSeen meetingCount photoUrl embeddings conversations')
+        return await Person.find(filter)
+          .select('patientId name relationship summary lastSeen meetingCount photoUrl embeddings angleEmbeddings conversations')
           .lean();
       } catch (err) {
         logger.warn('db_query_failed_fallback', { error: err.message });
       }
     }
-    return this.fallbackPeople;
+    if (!patientId) return this.fallbackPeople;
+    return this.fallbackPeople.filter((p) => (p.patientId || 'default') === patientId);
   }
 
-  async listSummaries() {
+  async listSummaries(patientId = null) {
+    const filter = patientId ? { patientId } : {};
     if (this.isDbConnected()) {
       try {
-        const docs = await Person.find({}).select('-embeddings').sort({ lastSeen: -1 });
+        const docs = await Person.find(filter).select('-embeddings -angleEmbeddings').sort({ lastSeen: -1 });
         return docs.map((d) => this.formatSummary(d));
       } catch (err) {
         logger.warn('db_list_failed_fallback', { error: err.message });
       }
     }
     return [...this.fallbackPeople]
+      .filter((p) => !patientId || (p.patientId || 'default') === patientId)
       .sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen))
       .map((p) => this.formatSummary(p));
   }
 
-  async findById(id) {
+  async findById(id, patientId = null) {
     if (!id || typeof id !== 'string') return null;
 
     if (this.isDbConnected() && !id.startsWith('temp_')) {
       if (!mongoose.Types.ObjectId.isValid(id)) return null;
-      return Person.findById(id);
+      const doc = await Person.findById(id);
+      if (!doc) return null;
+      if (patientId && (doc.patientId || 'default') !== patientId) return null;
+      return doc;
     }
 
-    return this.fallbackPeople.find((p) => p.tempId === id || p._id?.toString() === id) || null;
+    const found = this.fallbackPeople.find((p) => p.tempId === id || p._id?.toString() === id) || null;
+    if (!found) return null;
+    if (patientId && (found.patientId || 'default') !== patientId) return null;
+    return found;
   }
 
-  async create({ name, embeddings, relationship, summary, photoUrl }) {
+  async create({ name, embeddings, angleEmbeddings = [], relationship, summary, photoUrl, patientId = 'default' }) {
     const safePhotoUrl =
       typeof photoUrl === 'string' && /^(https?:\/\/|data:image\/)/i.test(photoUrl.trim())
         ? photoUrl.trim().slice(0, 500)
         : '';
 
+    const sanitizedAngles = Array.isArray(angleEmbeddings)
+      ? angleEmbeddings.slice(0, MAX_ANGLE_EMBEDDINGS - 1)
+      : [];
+
     const personData = {
+      patientId: patientId || 'default',
       name,
       embeddings,
+      angleEmbeddings: sanitizedAngles,
       relationship: relationship || 'Unknown',
       summary: summary || `${name} — newly registered (${relationship || 'Unknown'}).`,
       photoUrl: safePhotoUrl,
@@ -122,6 +143,25 @@ class PersonStore {
     this.fallbackPeople.push(personData);
     this._persistToDisk();
     return personData;
+  }
+
+  async addAngleEmbedding(person, newEmbedding) {
+    const existing = getPersonEmbeddings(person, newEmbedding.length);
+    const isNearDuplicate = existing.some((vec) => cosineSimilarity(vec, newEmbedding) > 0.985);
+    if (isNearDuplicate) {
+      return { added: false, angleCount: existing.length, reason: 'duplicate' };
+    }
+
+    if (!Array.isArray(person.angleEmbeddings)) {
+      person.angleEmbeddings = [];
+    }
+
+    if (existing.length >= MAX_ANGLE_EMBEDDINGS) {
+      person.angleEmbeddings.shift();
+    }
+    person.angleEmbeddings.push(newEmbedding);
+    await this.saveRecord(person);
+    return { added: true, angleCount: getPersonEmbeddings(person, newEmbedding.length).length };
   }
 
   async recordSighting(person) {
@@ -153,15 +193,18 @@ class PersonStore {
     this._persistToDisk();
   }
 
-  async deleteById(id) {
+  async deleteById(id, patientId = null) {
     if (!id || typeof id !== 'string') return null;
 
     if (this.isDbConnected() && !id.startsWith('temp_')) {
       if (!mongoose.Types.ObjectId.isValid(id)) return null;
-      return Person.findByIdAndDelete(id);
+      const filter = patientId ? { _id: id, patientId } : { _id: id };
+      return Person.findOneAndDelete(filter);
     }
 
-    const idx = this.fallbackPeople.findIndex((p) => p.tempId === id || p._id?.toString() === id);
+    const idx = this.fallbackPeople.findIndex(
+      (p) => (p.tempId === id || p._id?.toString() === id) && (!patientId || (p.patientId || 'default') === patientId)
+    );
     if (idx === -1) return null;
     const [removed] = this.fallbackPeople.splice(idx, 1);
     this._persistToDisk();

@@ -27,9 +27,38 @@ function cosineSimilarity(vecA, vecB) {
 }
 
 /**
- * Find the best match from an array of stored people.
+ * Extract all valid embedding vectors (primary + angleEmbeddings) for a person.
+ */
+function getPersonEmbeddings(person, expectedLength = 128) {
+  const vectors = [];
+
+  if (Array.isArray(person?.embeddings)) {
+    if (person.embeddings.length === expectedLength && typeof person.embeddings[0] === 'number') {
+      vectors.push(person.embeddings);
+    } else if (Array.isArray(person.embeddings[0])) {
+      for (const vec of person.embeddings) {
+        if (Array.isArray(vec) && vec.length === expectedLength) {
+          vectors.push(vec);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(person?.angleEmbeddings)) {
+    for (const vec of person.angleEmbeddings) {
+      if (Array.isArray(vec) && vec.length === expectedLength) {
+        vectors.push(vec);
+      }
+    }
+  }
+
+  return vectors;
+}
+
+/**
+ * Find the best match from an array of stored people (supporting multi-angle embeddings).
  * @param {number[]} inputEmbedding - The face embedding to match
- * @param {Array} people - Array of Person documents from MongoDB
+ * @param {Array} people - Array of Person documents
  * @param {number} threshold - Minimum similarity to consider a match (default: 0.6)
  * @returns {{ match: object|null, similarity: number }}
  */
@@ -38,12 +67,19 @@ function findBestMatch(inputEmbedding, people, threshold = 0.6) {
   let bestSimilarity = -1;
 
   for (const person of people) {
-    if (!Array.isArray(person?.embeddings) || person.embeddings.length !== inputEmbedding.length) {
-      continue;
+    const candidateVectors = getPersonEmbeddings(person, inputEmbedding.length);
+    if (candidateVectors.length === 0) continue;
+
+    let personBest = -1;
+    for (const vec of candidateVectors) {
+      const similarity = cosineSimilarity(inputEmbedding, vec);
+      if (similarity > personBest) {
+        personBest = similarity;
+      }
     }
-    const similarity = cosineSimilarity(inputEmbedding, person.embeddings);
-    if (similarity > bestSimilarity) {
-      bestSimilarity = similarity;
+
+    if (personBest > bestSimilarity) {
+      bestSimilarity = personBest;
       bestMatch = person;
     }
   }
@@ -55,4 +91,4 @@ function findBestMatch(inputEmbedding, people, threshold = 0.6) {
   return { match: null, similarity: bestSimilarity };
 }
 
-module.exports = { cosineSimilarity, findBestMatch };
+module.exports = { cosineSimilarity, findBestMatch, getPersonEmbeddings };
